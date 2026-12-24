@@ -15,6 +15,23 @@
 <img src="claude-project-thread-2xq8w5/8-docs-search.png" width="260" alt="8-docs-search.png">
 <img src="claude-project-thread-2xq8w5/9-docs-search-en.png" width="260" alt="9-docs-search-en.png">
 
+## claude-project-thread-4g1w6t
+
+<img src="claude-project-thread-4g1w6t/1-settings-indexing.png" width="260" alt="1-settings-indexing.png">
+<img src="claude-project-thread-4g1w6t/10-mail-search.png" width="260" alt="10-mail-search.png">
+<img src="claude-project-thread-4g1w6t/11-video-search.png" width="260" alt="11-video-search.png">
+<img src="claude-project-thread-4g1w6t/12-video-player.png" width="260" alt="12-video-player.png">
+<img src="claude-project-thread-4g1w6t/13-resume-no-docs.png" width="260" alt="13-resume-no-docs.png">
+<img src="claude-project-thread-4g1w6t/14-scope-docs.png" width="260" alt="14-scope-docs.png">
+<img src="claude-project-thread-4g1w6t/2-home.png" width="260" alt="2-home.png">
+<img src="claude-project-thread-4g1w6t/3-search-grid.png" width="260" alt="3-search-grid.png">
+<img src="claude-project-thread-4g1w6t/4-search-cards.png" width="260" alt="4-search-cards.png">
+<img src="claude-project-thread-4g1w6t/5-detail.png" width="260" alt="5-detail.png">
+<img src="claude-project-thread-4g1w6t/6-search-date.png" width="260" alt="6-search-date.png">
+<img src="claude-project-thread-4g1w6t/7-settings.png" width="260" alt="7-settings.png">
+<img src="claude-project-thread-4g1w6t/8-docs-search.png" width="260" alt="8-docs-search.png">
+<img src="claude-project-thread-4g1w6t/9-docs-search-en.png" width="260" alt="9-docs-search-en.png">
+
 ## claude-project-thread-6jefsu
 
 <img src="claude-project-thread-6jefsu/1-settings-indexing.png" width="260" alt="1-settings-indexing.png">
