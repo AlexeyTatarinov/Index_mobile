@@ -28,6 +28,10 @@ struct SearchView: View {
     @State private var hidden: Set<String> = []
     /// What dictation put in the field, to learn from the user's corrections.
     @State private var heardText: String?
+    /// The text dictation last wrote to the field; anything else there was typed by the user.
+    @State private var dictated = ""
+    @State private var isSearching = false
+    @State private var searchTask: Task<Void, Never>?
     @State private var didAutoOpen = false
     @State private var submittedQuery = UserDefaults.standard.string(forKey: "autoQuery") ?? ""
     @AppStorage("ui.searchScope") private var scope: SearchScope = .all
@@ -69,12 +73,12 @@ struct SearchView: View {
 
     private var showingResults: Bool {
         !submittedQuery.isEmpty
-            && (engine.lastQueryInfo != nil || docs.lastQueryInfo != nil || !engine.results.isEmpty || !docs.results.isEmpty || !mail.results.isEmpty || !video.results.isEmpty)
+            && (isSearching || engine.lastQueryInfo != nil || docs.lastQueryInfo != nil || !engine.results.isEmpty || !docs.results.isEmpty || !mail.results.isEmpty || !video.results.isEmpty)
     }
 
     private var queryInfo: String? {
         let parts = [engine.lastQueryInfo, video.lastQueryInfo, docs.lastQueryInfo.map { "документы: \($0)" },
-                     mail.results.isEmpty ? nil : mail.lastQueryInfo.map { "почта: \($0)" }].compactMap { $0 }
+                     mail.lastQueryInfo.map { "почта: \($0)" }].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
@@ -121,7 +125,8 @@ struct SearchView: View {
                             docsConnected: !docs.userFolders.isEmpty,
                             mailConnected: mail.isConnected,
                             onConnectDocs: { router.openSettings(.documents) },
-                            onConnectMail: { router.openSettings(.mail) }
+                            onConnectMail: { router.openSettings(.mail) },
+                            isSearching: isSearching
                         )
                         .id(submittedQuery + scope.rawValue)
                     } else {
@@ -178,11 +183,15 @@ struct SearchView: View {
                 }
             }
             .onChange(of: speech.transcript) { _, text in
-                if speech.isRecording && !text.isEmpty { query = text }
+                // Words typed after tapping the field are not overwritten by late results.
+                if speech.isRecording && !text.isEmpty && query == dictated {
+                    dictated = text
+                    query = text
+                }
             }
             .onChange(of: searchFocused) { _, focused in
                 // Tapping the field while dictating means "I want to fix it": stop listening.
-                if focused && speech.isRecording { speech.stop() }
+                if focused && speech.isRecording { Task { await speech.stop() } }
             }
             .onChange(of: scope) { _, _ in
                 // Switching the source re-runs the current query there.
@@ -264,9 +273,13 @@ struct SearchView: View {
     /// Mic: dictation fills the field; the user checks it and presses Send.
     private func toggleVoice() {
         searchFocused = false
+        if !speech.isRecording { dictated = query }
         speech.toggle { text in
-            query = text
             heardText = text
+            if query == dictated {
+                dictated = text
+                query = text
+            }
             // Open the keyboard on the heard text, so it can be fixed before sending.
             searchFocused = true
         }
@@ -276,9 +289,11 @@ struct SearchView: View {
     /// If dictation is still on, its text is the field's text.
     private func send() {
         if speech.isRecording {
-            let heard = speech.stop()
-            heardText = nil
-            run(query: heard.isEmpty ? query : heard)
+            Task {
+                let heard = await speech.stop(deliver: false)
+                heardText = nil
+                run(query: heard.isEmpty || query != dictated ? query : heard)
+            }
         } else {
             run(query: query)
         }
@@ -288,8 +303,28 @@ struct SearchView: View {
     private func submit(_ text: String) {
         guard !text.isEmpty else { return }
         learning.currentQuery = text
-        if scope.includes(.document) { Task { await DocumentEngine.shared.search(text) } }
-        if scope.includes(.mail) && mail.consentGiven { Task { await mail.search(text) } }
-        if scope.includes(.photo) { Task { await engine.search(text: text) } }
+        // Each source drops the results of an older query by itself; here only the indicator is ours.
+        searchTask?.cancel()
+        isSearching = true
+        let scope = scope
+        searchTask = Task {
+            async let documents: Void = searchDocuments(text, scope)
+            async let emails: Void = searchMail(text, scope)
+            async let photos: Void = searchPhotos(text, scope)
+            _ = await (documents, emails, photos)
+            if !Task.isCancelled { isSearching = false }
+        }
+    }
+
+    private func searchDocuments(_ text: String, _ scope: SearchScope) async {
+        if scope.includes(.document) { await DocumentEngine.shared.search(text) }
+    }
+
+    private func searchMail(_ text: String, _ scope: SearchScope) async {
+        if scope.includes(.mail) && mail.consentGiven { _ = await mail.search(text) }
+    }
+
+    private func searchPhotos(_ text: String, _ scope: SearchScope) async {
+        if scope.includes(.photo) { await engine.search(text: text) }
     }
 }

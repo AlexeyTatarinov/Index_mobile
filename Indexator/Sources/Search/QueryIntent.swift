@@ -12,25 +12,33 @@ struct QueryIntent: Equatable {
 
     /// Word stems (lowercased) that point to files rather than pictures.
     static let documentStems = [
-        "резюме", "cv", "resume", "договор", "контракт", "contract", "счёт", "счет", "invoice",
+        "резюме", "resume", "договор", "контракт", "contract", "счёт", "счет", "invoice",
         "документ", "файл", "pdf", "docx", "word", "excel", "таблиц", "презентац", "отчёт", "отчет",
         "справк", "заявлен", "анкет", "инструкц", "руководств", "квитанц", "выписк", "налог",
-        "декларац", "акт ", "доверенност", "полис", "страховк", "диплом", "сертификат", "приказ",
-        "протокол", "смет", "бланк", "статья", "книг", "конспект", "лекци", "курсов", "реферат",
+        "декларац", "доверенност", "полис", "страховк", "диплом", "сертификат", "приказ",
+        "протокол", "бланк", "статья", "книг", "конспект", "лекци", "курсов", "реферат",
         "заметк", "report", "document", "file", "agreement", "manual", "receipt",
     ]
 
+    /// Too short to compare by beginning: «акт» is not «актёр».
+    static let documentWords: Set<String> = ["акт", "акты", "акта", "смета", "смету", "сметы", "cv"]
+
     /// Word stems that point to email.
     static let mailStems = [
-        "письм", "почт", "email", "e-mail", "mail", "gmail", "рассылк", "переписк", "ответ от", "от банка",
+        "письм", "почт", "email", "mail", "gmail", "рассылк", "переписк",
         "уведомлени", "подтверждени", "бронировани", "booking", "билет", "заказ",
     ]
 
     static func detect(_ query: String) -> QueryIntent {
-        let text = " " + query.lowercased() + " "
+        let words = query.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        let phrase = " " + words.joined(separator: " ") + " "
         var intent = QueryIntent()
-        intent.wantsDocuments = documentStems.contains { text.contains($0) }
-        intent.wantsMail = mailStems.contains { text.contains($0) }
+        // By the beginning of a word: «факт» is not «акт», «сметана» is not «смета».
+        intent.wantsDocuments = DocumentKind.inQuery(words) != nil || words.contains { word in
+            documentWords.contains(word) || documentStems.contains { word.hasPrefix($0) }
+        }
+        intent.wantsMail = words.contains { word in mailStems.contains { word.hasPrefix($0) } }
+            || [" ответ от ", " от банка ", " e mail "].contains { phrase.contains($0) }
         return intent
     }
 }

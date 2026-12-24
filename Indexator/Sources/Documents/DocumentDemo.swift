@@ -18,6 +18,8 @@ enum DocumentDemo {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         // Written once, so later launches find nothing new to index.
         for (name, text) in samples where !FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
+            try? FileManager.default.createDirectory(at: folder.appendingPathComponent(name).deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
             try? text.write(to: folder.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
         let pdf = folder.appendingPathComponent("Договор аренды.pdf")
@@ -33,7 +35,42 @@ enum DocumentDemo {
         }
     }
 
+    /// Files in the demo folder: the samples and the PDF.
+    static var count: Int { samples.count + 1 }
+
     private static let samples: [(String, String)] = [
+        // A CV that never says so, in the text or in the name.
+        ("Alexey_QA_2024.txt", """
+        Алексей Иванов
+        Валенсия, Испания, alexey@example.com, +34 600 000 000
+
+        Опыт работы
+        2021 – по настоящее время: тестировщик, игровая студия. Тест-кейсы, баг-репорты, проверка VR-игр.
+        2018 – 2021: инженер по качеству, банк. Автотесты на Python, SQL, Jira.
+
+        Образование
+        Технический университет, 2017, прикладная информатика
+
+        Навыки
+        Python, SQL, Jira, Postman, Unity
+
+        Языки
+        Русский, английский B2, испанский A2
+        """),
+        // A name glued from two words.
+        ("MyResume.txt", """
+        Portfolio links and a short introduction for recruiters. Game testing, VR headsets, bug reports.
+        """),
+        // The folder says what is inside.
+        ("Резюме/Для студии.txt", """
+        Краткая версия на одну страницу: тестирование игр, проверка сборок на консолях, отчёты об ошибках.
+        """),
+        // A job ad has almost the same words as a CV.
+        ("Вакансия тестировщика.txt", """
+        Мы ищем тестировщика игр в команду. Требования к кандидату: опыт работы от двух лет, знание Jira, \
+        английский B1. Образование: техническое. Навыки: Python, SQL. Мы предлагаем удалённую работу и страховку. \
+        Чтобы откликнуться, напишите на jobs@example.com.
+        """),
         ("Налоговый вычет.txt", """
         Имущественный налоговый вычет при покупке квартиры.
         Чтобы вернуть 13% от стоимости жилья, подайте декларацию 3-НДФЛ в налоговую инспекцию. \

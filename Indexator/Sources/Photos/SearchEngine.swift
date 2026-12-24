@@ -145,7 +145,7 @@ final class SearchEngine: ObservableObject {
         if docsDemo {
             for _ in 0..<600 {
                 let docs = DocumentEngine.shared
-                if !docs.isIndexing && docs.stats.chunks >= 6 { break }
+                if !docs.isIndexing && docs.stats.documents >= DocumentDemo.count { break }
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
         }
@@ -302,6 +302,7 @@ final class SearchEngine: ObservableObject {
         let wanted = maxCount > 0 ? Array(assets.prefix(maxCount)) : assets
         let outcome = await runIndexing(assets: wanted, reason: reason, deadline: deadline)
         if !outcome.cancelled { await labelMissingPhotos(deadline: deadline) }
+        if !outcome.cancelled { await rereadSmallText(deadline: deadline) }
         result.added = outcome.added
         result.remaining = outcome.remaining
         result.isCancelled = outcome.cancelled
@@ -329,6 +330,52 @@ final class SearchEngine: ObservableObject {
             done += 1
         }
         log.add(String(format: "Метки сцен: готово %d за %.0f с", done, CFAbsoluteTimeGetCurrent() - start))
+    }
+
+    /// Reads small print on photos of documents. Returns the quick pass's text when the
+    /// second pass is not needed or found less.
+    private func readSmallText(_ asset: PHAsset, quick: String, labels: [(String, Float)]) async -> String {
+        guard TextRecognizer.needsSmallText(quickLength: quick.count, labels: labels),
+              let large = await PhotoLibrary.cgImage(for: asset, side: TextRecognizer.smallSide) else { return quick }
+        let full = (try? await onWorker { autoreleasepool { TextRecognizer.recognizeSmall(in: large) } }) ?? ""
+        return full.count > quick.count ? full : quick
+    }
+
+    /// Photos indexed before the second pass existed get it here, without redoing the rest.
+    /// Stops at any moment and continues on the next pass.
+    private func rereadSmallText(deadline: Date?) async {
+        guard ocrEnabled, let database else { return }
+        let old = database.idsWithOldText()
+        guard !old.isEmpty else { return }
+        let todo = old.filter { TextRecognizer.needsSmallText(quickLength: $0.length, labels: database.labelsById[$0.id] ?? []) }
+        let ids = Set(todo.map(\.id))
+        database.markTextCurrent(old.map(\.id).filter { !ids.contains($0) })
+        guard !todo.isEmpty else { return }
+        log.add("Мелкий текст: перечитываю \(todo.count) фото")
+        var done = 0
+        let start = CFAbsoluteTimeGetCurrent()
+        for (id, length) in todo {
+            if Task.isCancelled { break }
+            if let deadline, Date() >= deadline { break }
+            let thermal = ProcessInfo.processInfo.thermalState
+            if thermal == .serious || thermal == .critical { break }
+            guard let asset = PhotoLibrary.asset(withId: id) else {
+                database.markTextCurrent([id])
+                continue
+            }
+            // No picture (iCloud, offline): this photo stays for the next pass.
+            guard let large = await PhotoLibrary.cgImage(for: asset, side: TextRecognizer.smallSide) else { continue }
+            let full = (try? await onWorker { autoreleasepool { TextRecognizer.recognizeSmall(in: large) } }) ?? ""
+            // The photo may have been deleted while it was read.
+            guard database.contains(id) else { continue }
+            if full.count > length {
+                try? database.setText(full, coarseLength: length, for: id)
+            } else {
+                database.markTextCurrent([id])
+            }
+            done += 1
+        }
+        log.add(String(format: "Мелкий текст: готово %d из %d за %.0f с", done, todo.count, CFAbsoluteTimeGetCurrent() - start))
     }
 
     private struct IndexingOutcome {
@@ -359,7 +406,7 @@ final class SearchEngine: ObservableObject {
             if let deadline, Date() >= deadline { stopReason = "кончилось фоновое время"; break }
             let thermal = ProcessInfo.processInfo.thermalState
             if thermal == .serious || thermal == .critical { stopReason = "телефон нагрелся, пауза"; break }
-            let side: CGFloat = useOCR ? 1024 : 256
+            let side: CGFloat = useOCR ? TextRecognizer.quickSide : 256
             guard let image = await PhotoLibrary.cgImage(for: asset, side: side) else {
                 failures += 1
                 progressDone += 1
@@ -378,10 +425,12 @@ final class SearchEngine: ObservableObject {
                         return (v, s, l, t1 - t0, CFAbsoluteTimeGetCurrent() - t1)
                     }
                 }
+                let smallStart = CFAbsoluteTimeGetCurrent()
+                let fullText = useOCR ? await readSmallText(asset, quick: text, labels: labels) : text
                 clipSeconds += tClip
-                ocrSeconds += tOCR
+                ocrSeconds += tOCR + (CFAbsoluteTimeGetCurrent() - smallStart)
                 embedded += 1
-                if !text.isEmpty { withText += 1 }
+                if !fullText.isEmpty { withText += 1 }
                 let location = asset.location?.coordinate
                 try database.insert(PhotoRecord(
                     id: asset.localIdentifier,
@@ -389,7 +438,8 @@ final class SearchEngine: ObservableObject {
                     latitude: location?.latitude,
                     longitude: location?.longitude,
                     vector: vector,
-                    text: text
+                    text: fullText,
+                    coarseLength: text.count
                 ))
                 database.setLabels(labels, for: asset.localIdentifier)
             } catch {
@@ -444,24 +494,25 @@ final class SearchEngine: ObservableObject {
 
     // MARK: - Search
 
-    /// Main entry point: any language, date words are turned into a filter.
-    func search(text: String) async {
-        let parsed = QueryParser.parse(text)
-        await search(parsed: parsed, modelText: parsed.text, shownQuery: text)
-    }
+    /// Bumped by every search, so a slow old one cannot overwrite a newer one's results.
+    private var searchToken = 0
 
-    /// `modelText` is what goes into the CLIP text encoder; `parsed.text` is the
-    /// user's own words without the date part, used for keyword search on OCR text.
-    /// `via` says how the Russian query became English, shown above the results.
-    func search(parsed: ParsedQuery, modelText: String, shownQuery: String, via: String? = nil) async {
+    /// Main entry point: any language, date words are turned into a filter, commands
+    /// («найди», «покажи») and order words («последние») do not reach the picture model.
+    func search(text shownQuery: String) async {
         guard let clip, let database else { return }
+        searchToken += 1
+        let token = searchToken
+        let request = SearchRequest.parse(shownQuery)
         let start = CFAbsoluteTimeGetCurrent()
+        // A kind of document is searched by its name: the rest of the sentence
+        // («которое я отправлял…») is not something a picture can show.
+        var modelText = request.kind == nil ? request.text : request.words.joined(separator: " ")
 
         // A city in the query becomes a GPS filter, and its words leave the semantic part:
         // «архитектура Валенсии» = photos taken in Valencia that look like architecture.
-        var modelText = modelText
         var placeMatch: PlaceMatch?
-        if let match = PlaceIndex.shared.match(in: parsed.text) {
+        if let match = PlaceIndex.shared.match(in: request.text) {
             // Only a city where photos were actually taken counts; otherwise the word
             // probably means something else and stays in the query.
             if Self.photosNear(match, in: database) != nil {
@@ -477,7 +528,8 @@ final class SearchEngine: ObservableObject {
 
         // «видео природы»: "видео" says where to look, not what is in the picture.
         let media = Self.stripMediaWords(modelText)
-        if !media.text.isEmpty { modelText = media.text }
+        // «последние фото», «фото за прошлую неделю»: no subject at all, just the newest ones.
+        if !media.text.isEmpty || request.newestFirst || request.dateFilter != nil { modelText = media.text }
         lastWantsVideo = media.video
         let semantic = modelText.trimmingCharacters(in: .whitespacesAndNewlines)
         log.add("Запрос «\(shownQuery)»: ищу…")
@@ -491,11 +543,13 @@ final class SearchEngine: ObservableObject {
                 let prompt = Self.prompt(for: semantic)
                 vector = try await onWorker { try clip.embed(text: prompt) }
             } catch {
+                guard token == searchToken else { return }
                 lastQueryInfo = "Ошибка: \(error.localizedDescription)"
                 log.add("Ошибка кодирования запроса: \(error)")
                 return
             }
         }
+        guard token == searchToken else { return }
         let encoded = CFAbsoluteTimeGetCurrent()
         let count = min(database.count, database.ids.count, database.created.count, database.months.count)
         // Rows can shift while the encoder runs (deleted photos), so the place filter is built now.
@@ -504,7 +558,7 @@ final class SearchEngine: ObservableObject {
 
         // Candidate rows after the date filter.
         var allowed: [Bool]? = nil
-        if let filter = parsed.dateFilter {
+        if let filter = request.dateFilter {
             allowed = (0..<count).map { filter.matches(seconds: database.created[$0], month: database.months[$0]) }
         }
         func isAllowed(_ row: Int) -> Bool {
@@ -515,7 +569,7 @@ final class SearchEngine: ObservableObject {
         if let place {
             info.append("место: \(place.0.displayName) (\(place.1.count) фото)")
         }
-        if let filter = parsed.dateFilter {
+        if let filter = request.dateFilter {
             let n = allowed?.filter { $0 }.count ?? 0
             info.append("фильтр: \(filter.label) (\(n) фото)")
         }
@@ -526,6 +580,7 @@ final class SearchEngine: ObservableObject {
             // photographed there. Ask «Валенсия собака» for anything else taken in the city.
             let viewVector = try? await onWorker { try clip.embed(text: Self.placeViewPrompt) }
             let baseline = await photoBaselines(count: count)
+            guard token == searchToken else { return }
             var rows = (0..<count).filter { isAllowed($0) && !database.isTextHeavy(row: $0) }
             if let viewVector {
                 let s = VectorMath.scores(query: viewVector, matrix: database.vectors, rows: count)
@@ -535,7 +590,7 @@ final class SearchEngine: ObservableObject {
                 lastAdjusted = Dictionary(uniqueKeysWithValues: rows.prefix(40).map { (database.ids[$0], adjusted($0)) })
             }
             results = rows.prefix(120).map { SearchHit(id: database.ids[$0], score: 0, textMatch: false) }
-            if let filter = parsed.dateFilter {
+            if let filter = request.dateFilter {
                 VideoEngine.shared.search(dateFilter: filter)
             } else {
                 VideoEngine.shared.clearResults()
@@ -547,16 +602,18 @@ final class SearchEngine: ObservableObject {
         }
 
         if semantic.isEmpty {
-            // Only a date was given: newest first inside the filter.
+            // Only a date or «последние фото»: newest first inside the filter.
             let rows = (0..<count).filter(isAllowed)
                 .sorted { database.created[$0] > database.created[$1] }
                 .prefix(120)
             results = rows.map { SearchHit(id: database.ids[$0], score: 0, textMatch: false) }
-            if let filter = parsed.dateFilter {
+            if let filter = request.dateFilter {
                 VideoEngine.shared.search(dateFilter: filter)
             } else {
-                VideoEngine.shared.clearResults()
+                // «последние видео»: every video, newest first.
+                VideoEngine.shared.search(dateFilter: DateFilter(label: ""))
             }
+            if request.dateFilter == nil { info.append("сначала новые") }
             lastQueryInfo = info.joined(separator: " · ")
             return
         }
@@ -565,6 +622,7 @@ final class SearchEngine: ObservableObject {
         // «собака», «попугай» and «еда» alike). Subtracting each photo's average score over a
         // set of unrelated captions removes that bias, so the ranking reflects the query.
         let baseline = await photoBaselines(count: count)
+        guard token == searchToken else { return }
 
         do {
             let scores = VectorMath.scores(query: vector, matrix: database.vectors, rows: count)
@@ -576,10 +634,14 @@ final class SearchEngine: ObservableObject {
             // Text on the photo is explicit evidence and may add photos on its own, but the
             // city words are already a GPS filter and do not count as text here.
             let placeWords = placeMatch?.words ?? []
-            let words = (parsed.text + " " + semantic)
-                .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+            let words = request.words
                 .filter { !placeWords.contains(PlaceIndex.normalize($0)) && !Self.isMediaWord($0) }
-            let textRanked = words.isEmpty ? [] : database.textMatches(words: words).filter(isAllowed)
+            var textRanked = words.isEmpty ? [] : database.textMatches(words: words).filter(isAllowed)
+            if let kind = request.kind {
+                // A photographed CV that never says "CV" is told by its sections.
+                let known = Set(textRanked)
+                textRanked += database.rows(of: kind).filter { isAllowed($0) && !known.contains($0) }.sorted(by: >)
+            }
             let textSet = Set(textRanked)
 
             // Photos that are mostly text (notes, lists, documents) all look alike to CLIP:
@@ -624,8 +686,14 @@ final class SearchEngine: ObservableObject {
             for (rank, row) in labelRanked.enumerated() where fused[row] != nil {
                 fused[row, default: 0] += 0.5 / Double(60 + rank)
             }
-            let top = fused.sorted { ($0.value, adjusted($0.key)) > ($1.value, adjusted($1.key)) }.prefix(90)
-            results = top.map { SearchHit(id: database.ids[$0.key], score: score($0.key), textMatch: textSet.contains($0.key)) }
+            var top = fused.sorted { ($0.value, adjusted($0.key)) > ($1.value, adjusted($1.key)) }.prefix(90).map(\.key)
+            if request.newestFirst {
+                // «последние фото собаки»: sure matches by date, then the doubtful ones by date.
+                func isSure(_ row: Int) -> Bool { textSet.contains(row) || adjusted(row) >= bestAdjusted * 0.75 }
+                func time(_ row: Int) -> Double { database.created[row].isNaN ? 0 : database.created[row] }
+                top = top.filter(isSure).sorted { time($0) > time($1) } + top.filter { !isSure($0) }.sorted { time($0) > time($1) }
+            }
+            let hits = top.map { SearchHit(id: database.ids[$0], score: score($0), textMatch: textSet.contains($0)) }
             // Broad subjects («природа», «город») cover many different scenes; one caption
             // misses most of them in video frames, so videos also try a few typical scenes.
             let broad = Self.broadScenes(for: semantic)
@@ -633,13 +701,14 @@ final class SearchEngine: ObservableObject {
             if !broad.isEmpty {
                 sceneVectors = (try? await onWorker { try broad.map { try clip.embed(text: $0) } }) ?? []
             }
-            VideoEngine.shared.search(vector: vector, words: words, dateFilter: parsed.dateFilter, photoBest: best,
+            guard token == searchToken else { return }
+            results = hits
+            VideoEngine.shared.search(vector: vector, words: words, dateFilter: request.dateFilter, photoBest: best,
                                       photoBestAdjusted: clipRanked.isEmpty ? nil : bestAdjusted,
                                       references: referenceVectors, extraVectors: sceneVectors,
                                       relaxed: media.video || !broad.isEmpty, broad: !broad.isEmpty)
 
             let done = CFAbsoluteTimeGetCurrent()
-            if let via { info.insert(via, at: 0) }
             info.insert("Ищу: «\(semantic)»", at: 0)
             info.append(String(format: "похожих %d, лучший %.2f (%+.3f)", clipRanked.count, best, bestAdjusted))
             info.append(String(format: "текст %.0f мс, поиск %.0f мс", (encoded - start) * 1000, (done - encoded) * 1000))
@@ -732,14 +801,8 @@ final class SearchEngine: ObservableObject {
     /// The last query named videos («видео природы»): videos go first in the results.
     @Published private(set) var lastWantsVideo = false
 
-    nonisolated static let videoWords: Set<String> = [
-        "видео", "видос", "видосы", "видосик", "ролик", "ролики", "роликов", "ролика", "видеоролик", "видеоролики",
-        "запись", "записи", "video", "videos", "clip", "clips", "movie", "movies",
-    ]
-    nonisolated static let photoWords: Set<String> = [
-        "фото", "фотки", "фотку", "фотографии", "фотография", "фотографию", "фоток", "снимки", "снимок", "снимков",
-        "картинки", "картинка", "photo", "photos", "picture", "pictures", "pic", "pics",
-    ]
+    nonisolated static let videoWords = SearchEngineWords.video
+    nonisolated static let photoWords = SearchEngineWords.photo
 
     nonisolated static func isMediaWord(_ word: String) -> Bool {
         let w = word.lowercased()

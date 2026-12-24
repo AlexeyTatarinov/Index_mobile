@@ -22,6 +22,8 @@ struct ResultsView: View {
     var mailConnected = true
     var onConnectDocs: () -> Void = {}
     var onConnectMail: () -> Void = {}
+    /// A search is still running: an empty list does not mean "nothing found" yet.
+    var isSearching = false
 
     @State private var kindFilter: ResultItem.Kind?
     @State private var showInfo = false
@@ -49,7 +51,11 @@ struct ResultsView: View {
                     .padding(.horizontal, 16)
                     .onTapGesture { withAnimation { showInfo.toggle() } }
             }
-            if filtered.isEmpty && hints.isEmpty {
+            if filtered.isEmpty && isSearching {
+                ProgressView("Ищу…")
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
+            } else if filtered.isEmpty && hints.isEmpty {
                 ContentUnavailableView(
                     "Ничего не нашлось",
                     systemImage: "magnifyingglass",
@@ -421,6 +427,11 @@ struct TextResultCard: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                }
+                if !item.textMatch {
+                    Label("Похоже по смыслу", systemImage: "sparkles")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
                 if let snippet = item.snippet, !snippet.isEmpty {
                     Text(snippet)

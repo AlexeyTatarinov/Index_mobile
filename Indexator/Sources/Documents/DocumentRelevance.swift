@@ -7,51 +7,98 @@
 import Foundation
 
 enum DocumentRelevance {
-    /// e5 cosine a document needs to be shown without any of the query's words.
-    /// Unrelated text sits around 0.78–0.83 with e5-small; real paraphrases land above this.
+    /// Similarity at which a document is shown without any of the query's words, whatever the rest scores.
     static let semanticOnlyMinScore: Float = 0.86
     /// Meaning-only documents shown after the text matches, at most.
     static let semanticOnlyLimit = 3
+    /// e5 scores are squeezed into 0.75–0.90, and a fixed threshold misses real matches. What tells
+    /// a match is the distance from this query's typical (median) score: measured on 23 documents,
+    /// unrelated text stays within +0.04, right answers start at about +0.055.
+    static let semanticMargin: Float = 0.05
+    static let semanticFloor: Float = 0.81
+    /// With fewer documents than this the median says nothing.
+    static let semanticMinSamples = 8
+
+    /// The score a meaning-only result needs, given all scores of this query.
+    static func semanticThreshold(scores: [Float]) -> Float {
+        guard scores.count >= semanticMinSamples else { return semanticOnlyMinScore }
+        let median = scores.sorted()[scores.count / 2]
+        return min(semanticOnlyMinScore, max(semanticFloor, median + semanticMargin))
+    }
+
+    /// Lowercased, "ё" read as "е".
+    static func fold(_ text: String) -> String {
+        text.lowercased().replacingOccurrences(of: "ё", with: "е")
+    }
 
     /// Query words as search stems: lowercased, stop words dropped, crude stemming.
     /// Two-letter words are kept ("CV", "ИП"), common short words are not.
     static func terms(_ query: String) -> [String] {
-        var seen = Set<String>()
-        return query
-            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            .map { $0.lowercased() }
-            .filter { $0.count >= 2 && !DocumentStore.stopWords.contains($0) }
-            .map { DocumentStore.stem($0) }
-            .filter { seen.insert($0).inserted }
+        termGroups(query, synonyms: false).compactMap(\.first)
     }
 
-    /// Words of a text, lowercased, for prefix checks.
+    /// Words of a text, folded, for prefix checks.
     static func words(_ text: String) -> Set<Substring> {
-        Set(text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }))
+        Set(fold(text).split(whereSeparator: { !$0.isLetter && !$0.isNumber }))
+    }
+
+    /// Words of a file name or path, also with glued words taken apart:
+    /// "MyResume.pdf" → my, resume; "AlexeyCV2024" → alexey, cv, 2024.
+    static func nameWords(_ name: String) -> Set<Substring> {
+        var spaced = ""
+        let chars = Array(name.precomposedStringWithCanonicalMapping)
+        for (i, c) in chars.enumerated() {
+            if i > 0 {
+                let p = chars[i - 1]
+                let nextIsLower = i + 1 < chars.count && chars[i + 1].isLowercase
+                if (p.isLowercase && c.isUppercase) || (p.isUppercase && c.isUppercase && nextIsLower)
+                    || (p.isLetter && c.isNumber) || (p.isNumber && c.isLetter) {
+                    spaced.append(" ")
+                }
+            }
+            spaced.append(c)
+        }
+        return words(name).union(words(spaced))
     }
 
     /// Query terms with their synonyms (QuerySynonyms): a group is found when any of
     /// its stems starts a word of the text, so «резюме» counts in a file named "CV".
-    static func termGroups(_ query: String) -> [[String]] {
+    static func termGroups(_ query: String, synonyms: Bool = true) -> [[String]] {
+        termGroups(words: query.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init), synonyms: synonyms)
+    }
+
+    static func termGroups(words: [String], synonyms: Bool = true) -> [[String]] {
         var seen = Set<String>()
-        return query
-            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            .map { $0.lowercased() }
+        return words
+            .map(fold)
             .filter { $0.count >= 2 && !DocumentStore.stopWords.contains($0) }
             .compactMap { word -> [String]? in
                 let term = DocumentStore.stem(word)
                 guard seen.insert(term).inserted else { return nil }
                 var group = [term]
+                guard synonyms else { return group }
                 for alt in QuerySynonyms.alternatives(for: word) {
-                    let t = DocumentStore.stem(QuerySynonyms.normalize(alt))
+                    let t = DocumentStore.stem(fold(QuerySynonyms.normalize(alt)))
                     if t.count >= 2, !group.contains(t) { group.append(t) }
                 }
                 return group
             }
     }
 
+    /// Short Latin words must match whole (or as a plural): "vol" (flight) is not "volume".
+    static func isWholeWord(_ stem: String) -> Bool {
+        stem.count <= 3 && stem.unicodeScalars.allSatisfy { $0.isASCII && $0.properties.isAlphabetic }
+            || indeclinable.contains(stem)
+    }
+
+    /// Words without endings; cutting them would make «резюме» match «резюмируя».
+    static let indeclinable: Set<String> = ["резюме", "портфолио", "кофе", "метро", "такси", "пальто", "шоссе", "радио"]
+
     private static func found(_ group: [String], in words: Set<Substring>) -> Bool {
-        group.contains { stem in words.contains { $0.hasPrefix(stem) } }
+        group.contains { stem in
+            if isWholeWord(stem) { return words.contains(Substring(stem)) || words.contains(Substring(stem + "s")) }
+            return words.contains { $0.hasPrefix(stem) }
+        }
     }
 
     /// Fraction of terms that start some word of the text.
@@ -75,6 +122,11 @@ enum DocumentRelevance {
         // ceil(80%) in integers, so five words need exactly four.
         let needed = (groups.count * 4 + 4) / 5
         return groups.filter { found($0, in: words) }.count >= needed
+    }
+
+    /// FTS5 expression for one stem.
+    static func ftsTerm(_ stem: String) -> String {
+        isWholeWord(stem) ? "\"\(stem)\" OR \"\(stem)s\"" : "\"\(stem)\"*"
     }
 
     // MARK: - Folders

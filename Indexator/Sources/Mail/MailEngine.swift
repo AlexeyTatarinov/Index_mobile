@@ -33,7 +33,7 @@ final class MailEngine: ObservableObject {
     @Published var clientId: String = UserDefaults.standard.string(forKey: "mail.clientId") ?? "" {
         didSet { UserDefaults.standard.set(clientId, forKey: "mail.clientId") }
     }
-    @Published var period: SyncPeriod = SyncPeriod(rawValue: UserDefaults.standard.object(forKey: "mail.periodDays") as? Int ?? 30) ?? .month {
+    @Published var period: SyncPeriod = SyncPeriod(rawValue: UserDefaults.standard.object(forKey: "mail.periodDays") as? Int ?? 365) ?? .year1 {
         didSet { UserDefaults.standard.set(period.rawValue, forKey: "mail.periodDays") }
     }
     @Published var customStart: Date = UserDefaults.standard.object(forKey: "mail.customStart") as? Date
@@ -68,6 +68,8 @@ final class MailEngine: ObservableObject {
     private var syncTask: Task<Void, Never>?
     private var embedder: MailTextEmbedding?
     private var embedderChecked = false
+    /// Bumped by every search, so a slow old one cannot overwrite a newer one's results.
+    private var searchToken = 0
     private let log = AppLog.shared
 
     var isConnected: Bool { account != nil }
@@ -330,22 +332,29 @@ final class MailEngine: ObservableObject {
     @discardableResult
     func search(_ query: String) async -> [MailHit] {
         guard let store else { return [] }
-        let parsed = QueryParser.parse(query)
-        let text = parsed.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let words = text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        searchToken += 1
+        let token = searchToken
+        results = []
+        lastQueryInfo = nil
+        let request = SearchRequest.parse(query)
         var vector: [Float]?
-        let embedder = text.isEmpty ? nil : loadEmbedder()
+        let embedder = request.words.isEmpty ? nil : loadEmbedder()
         if let embedder {
             // Short queries carry their synonyms: «резюме» also means "CV".
-            let meaningText = QuerySynonyms.expandedText(text)
+            let meaningText = QuerySynonyms.expandedText(request.text)
             vector = try? await Task.detached(priority: .userInitiated) { try embedder.embed(query: meaningText) }.value
         }
         let start = Date()
-        let hits = await store.search(words: words, queryVector: vector, model: embedder?.modelName, filter: parsed.dateFilter)
+        let hits = await store.search(words: request.words, queryVector: vector, model: embedder?.modelName, filter: request.dateFilter,
+                                      hints: request.hints, newestFirst: request.newestFirst, sentFirst: request.wantsSent)
+        // A newer search has started meanwhile: its results are the ones to show.
+        guard token == searchToken else { return hits }
         results = hits
         var info = ["писем: \(hits.count)"]
-        if let filter = parsed.dateFilter { info.append("фильтр: \(filter.label)") }
-        if vector == nil && !text.isEmpty { info.append("только по словам") }
+        // An email outside the downloaded period cannot be found; say so instead of just "nothing".
+        if hits.isEmpty { info.append("скачаны за период «\(period.title.lowercased())»") }
+        if let filter = request.dateFilter { info.append("фильтр: \(filter.label)") }
+        if vector == nil && !request.words.isEmpty { info.append("только по словам") }
         info.append(String(format: "%.0f мс", Date().timeIntervalSince(start) * 1000))
         lastQueryInfo = info.joined(separator: " · ")
         return hits
