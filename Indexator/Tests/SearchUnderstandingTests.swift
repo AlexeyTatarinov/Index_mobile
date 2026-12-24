@@ -179,6 +179,13 @@ final class DocumentStoreTests: XCTestCase {
         XCTAssertEqual(DocumentRelevance.semanticThreshold(scores: many), 0.83, accuracy: 0.001)
     }
 
+    func testPaymentAcrossLanguages() {
+        let groups = DocumentRelevance.termGroups(words: ["rent", "payment"])
+        XCTAssertTrue(DocumentRelevance.isTextMatch(groups: groups, words: DocumentRelevance.words("Ежемесячная арендная плата")))
+        XCTAssertFalse(DocumentRelevance.isTextMatch(groups: groups, words: DocumentRelevance.words("Аренда платья на вечер")))
+        XCTAssertTrue(QuerySynonyms.alternatives(for: "платье").isEmpty)
+    }
+
     func testShortLatinWordsMatchWhole() {
         let groups = DocumentRelevance.termGroups(words: ["рейс"])
         XCTAssertFalse(DocumentRelevance.isTextMatch(groups: groups, words: DocumentRelevance.words("volume control")))

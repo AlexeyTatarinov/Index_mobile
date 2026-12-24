@@ -91,8 +91,10 @@ enum DocumentRelevance {
             || indeclinable.contains(stem)
     }
 
-    /// Words without endings; cutting them would make «резюме» match «резюмируя».
-    static let indeclinable: Set<String> = ["резюме", "портфолио", "кофе", "метро", "такси", "пальто", "шоссе", "радио"]
+    /// Matched whole: words without endings («резюме» is not «резюмируя») and forms whose
+    /// stem starts unrelated words («плата» is not «платье»).
+    static let indeclinable: Set<String> = ["резюме", "портфолио", "кофе", "метро", "такси", "пальто", "шоссе", "радио",
+                                            "плата", "плату", "платы", "платой", "платеж"]
 
     private static func found(_ group: [String], in words: Set<Substring>) -> Bool {
         group.contains { stem in
