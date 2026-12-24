@@ -28,6 +28,8 @@ for row in got["queries"]:
     for f in q.get("forbid", []):
         if f in files:
             problems.append(f"{f} should not be found")
+    # Misses of the picture model we know about: reported every time, not counted as failures.
+    known = [f for f in q.get("knownMiss", []) if f not in files[:within]]
     if q.get("empty") and files:
         problems.append(f"expected nothing, got {len(files)}")
     docs = row.get("docs", [])
@@ -52,6 +54,8 @@ for row in got["queries"]:
     print(f"{mark} «{row['query']}» [{len(files)}, videos {row.get('videos', 0)} top {row.get('videoTop', 0):+.3f}] {shown}")
     if problems:
         print("     " + "; ".join(problems))
+    if known:
+        print("     known miss: " + ", ".join(known))
     if docs or mail:
         print(f"     docs: {', '.join(docs[:5]) or '-'} · mail: {', '.join(mail[:5]) or '-'}")
     print("     " + row["info"])

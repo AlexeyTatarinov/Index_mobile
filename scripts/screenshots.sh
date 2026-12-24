@@ -33,6 +33,9 @@ swift scripts/make-text-photo.swift text sample-photos/shopping-list.jpg \
   "Список покупок\nмолоко\nхлеб\nяйца 10 шт\nсыр\nпомидоры\nбананы\nвода 6 л\nстиральный порошок" $VLC || true
 swift scripts/make-text-photo.swift text sample-photos/meeting-notes.jpg \
   "Заметки к встрече\n1. обсудить сроки\n2. бюджет проекта\n3. отпуск в августе\n4. позвонить в банк\n5. договор с подрядчиком" || true
+# A CV in small print that never says "CV" or «резюме»: only the second, finer text pass reads it.
+swift scripts/make-text-photo.swift small sample-photos/cv-small.jpg \
+  "Мария Петрова, тестировщик\nmaria@example.com, +34 600 111 222\n\nОпыт работы\n2020 – 2024 тестировщик игр, студия\n2017 – 2020 инженер по качеству, банк\n\nОбразование\nТехнический университет, 2017\n\nНавыки\nPython, SQL, Jira, Unity\n\nЯзыки\nРусский, английский B2" || true
 [[ -s sample-photos/1050.jpg ]] && swift scripts/make-text-photo.swift copy sample-photos/valencia-view.jpg sample-photos/1050.jpg $VLC || true
 ls sample-photos | wc -l
 xcrun simctl addmedia "$DEVICE" sample-photos/*.jpg

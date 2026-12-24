@@ -111,7 +111,9 @@ enum VoiceFixes {
     }
 
     static var learned: [String: String] {
-        UserDefaults.standard.dictionary(forKey: learnedKey) as? [String: String] ?? [:]
+        // Older builds also learned other endings of the same word («собаку» → «собаки»); those are skipped.
+        (UserDefaults.standard.dictionary(forKey: learnedKey) as? [String: String] ?? [:])
+            .filter { QuerySynonyms.key($0.key) != QuerySynonyms.key($0.value) }
     }
 
     static func setLearned(_ fixes: [String: String]) {
@@ -132,8 +134,8 @@ enum VoiceFixes {
         return result
     }
 
-    /// The user fixed the dictated text before searching. Words that changed script
-    /// («сиви» → "CV") or were slightly misheard are remembered for next time; a different
+    /// The user fixed the dictated text before searching. Clear mishearings
+    /// («сиви» → "CV", see isMishearing) are remembered for next time; a different
     /// query typed over the dictation is not (too many words changed, or unrelated words).
     static func learn(heard: String, sent: String) {
         let a = heard.split(separator: " ").map(String.init)
@@ -146,14 +148,35 @@ enum VoiceFixes {
             let hw = h.lowercased().filter { $0.isLetter || $0.isNumber }
             let sw = s.filter { $0.isLetter || $0.isNumber || $0 == "-" }
             guard !hw.isEmpty, !sw.isEmpty else { continue }
-            let crossScript = isCyrillic(hw) != isCyrillic(sw.lowercased())
-            let close = hw.count >= 4 && distance(hw, sw.lowercased()) <= 2
-            if crossScript || close {
+            if isMishearing(heard: hw, sent: sw) {
                 fixes[hw] = sw
                 AppLog.shared.add("Голос: запомнил «\(hw)» → «\(sw)»")
             }
         }
         setLearned(fixes)
+    }
+
+    /// A clear mistake of dictation, not a change of mind: «собака» replaced with «кошка» or "dog",
+    /// or another ending of the same word, must not rewrite what is said next time.
+    static func isMishearing(heard: String, sent: String) -> Bool {
+        let s = sent.lowercased()
+        guard QuerySynonyms.key(heard) != QuerySynonyms.key(s) else { return false }
+        if isCyrillic(heard) != isCyrillic(s) {
+            // "CV", "QA": an abbreviation sounds nothing like its letters.
+            if sent.count <= 5, sent == sent.uppercased() { return true }
+            return distance(latin(heard), latin(s)) <= 3
+        }
+        // Names and titles: «Пети» heard for «Бети». Ordinary words are edited too often.
+        return sent.first?.isUppercase == true && heard.count >= 4 && distance(heard, s) <= 2
+    }
+
+    private static func latin(_ s: String) -> String {
+        let table: [Character: String] = [
+            "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "j", "з": "z", "и": "i", "й": "i", "к": "k",
+            "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "c",
+            "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "u", "я": "a",
+        ]
+        return s.map { table[$0] ?? String($0) }.joined()
     }
 
     static func isCyrillic(_ s: String) -> Bool {

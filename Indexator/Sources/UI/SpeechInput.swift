@@ -24,17 +24,32 @@ final class SpeechInput: ObservableObject {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var onFinish: ((String) -> Void)?
+    private var assembler = TranscriptAssembler()
+    /// The microphone is off and the last words are still being recognized.
+    private var isFinishing = false
+    /// What the last session heard, for a `stop()` that waited for the end.
+    private var lastText = ""
+    /// How long the last words may take after the microphone is off.
+    private static let finalWait: TimeInterval = 1.2
     /// Bumped on every start and stop, so late callbacks from an old session
     /// can't change the text after the user has stopped and started editing.
     private var session = 0
 
-    /// Words the recognizer should prefer when it hears them, so "CV" is not
-    /// heard as "Siri". Mostly Latin terms said inside Russian speech.
-    static let contextualStrings = [
+    /// Words the recognizer should prefer when it hears them: built-in ones, the user's
+    /// synonyms and the words the user corrected before.
+    static var contextualStrings: [String] {
+        var seen = Set<String>()
+        let all = Array(VoiceFixes.learned.values) + QuerySynonyms.userGroups.flatMap { $0 } + commonStrings
+        return Array(all.filter { seen.insert($0.lowercased()).inserted }.prefix(100))
+    }
+
+    /// Mostly Latin terms said inside Russian speech. "Siri" must not be here: it made
+    /// the recognizer prefer it when the user said "CV".
+    private static let commonStrings = [
         "CV", "резюме", "PDF", "Word", "Excel", "Gmail", "email", "iCloud", "Indexator",
         "скриншот", "скриншоты", "договор", "счёт", "invoice", "booking", "Booking",
         "Valencia", "Валенсия", "Telegram", "WhatsApp", "селфи", "видео", "фото",
-        "resume", "contract", "receipt", "ticket", "Siri", "iPhone", "QR",
+        "resume", "contract", "receipt", "ticket", "iPhone", "QR", "QA", "curriculum vitae",
     ]
 
     static var localeIdentifier: String {
@@ -43,7 +58,7 @@ final class SpeechInput: ObservableObject {
 
     func toggle(onFinish: @escaping (String) -> Void) {
         if isRecording {
-            stop()
+            Task { await stop() }
         } else if isStarting {
             // Second tap while the microphone was still being prepared: cancel.
             session += 1
@@ -60,6 +75,8 @@ final class SpeechInput: ObservableObject {
     private func start(onFinish: @escaping (String) -> Void) async {
         error = nil
         transcript = ""
+        assembler = TranscriptAssembler()
+        lastText = ""
         self.onFinish = onFinish
         session += 1
         let current = session
@@ -124,16 +141,15 @@ final class SpeechInput: ObservableObject {
                 Task { @MainActor in
                     guard let self, self.session == current, self.isRecording else { return }
                     if let result {
-                        self.transcript = VoiceFixes.apply(result.bestTranscription.formattedString)
+                        self.assembler.update(result.bestTranscription.formattedString,
+                                              endsPhrase: result.speechRecognitionMetadata != nil)
+                        self.transcript = VoiceFixes.apply(self.assembler.text)
                         if result.isFinal {
                             self.finish()
                         }
                     } else if let err {
                         // Used to end silently, so it looked like the button did nothing.
                         AppLog.shared.add("Голос: ошибка распознавания: \(err.localizedDescription)")
-                        if self.transcript.isEmpty {
-                            self.error = "Не расслышал. Нажмите на микрофон и скажите ещё раз."
-                        }
                         self.finish()
                     }
                 }
@@ -149,7 +165,7 @@ final class SpeechInput: ObservableObject {
     private func watchMicrophone(session current: Int) {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard self.session == current, self.isRecording, self.buffers == 0 else { return }
+            guard self.session == current, self.isRecording, !self.isFinishing, self.buffers == 0 else { return }
             AppLog.shared.add("Голос: за 2 с не пришло ни одного звукового буфера")
             self.error = "Микрофон не включился. Нажмите на микрофон ещё раз."
             self.onFinish = nil
@@ -158,28 +174,44 @@ final class SpeechInput: ObservableObject {
         }
     }
 
-    /// User tapped the button again: stop listening and use what was heard.
-    /// Returns the heard text, so a caller can use it right away.
+    /// Stops listening and waits a moment for the last words: the text on screen is always
+    /// a little behind the voice, and stopping at once used to cut the end of the query.
+    /// Returns the heard text. `deliver: false` skips the `onFinish` callback.
     @discardableResult
-    func stop() -> String {
+    func stop(deliver: Bool = true) async -> String {
         guard isRecording else { return "" }
-        request?.endAudio()
-        return finish()
+        if !deliver { onFinish = nil }
+        let current = session
+        if !isFinishing {
+            isFinishing = true
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
+            request?.endAudio()
+        }
+        let deadline = Date().addingTimeInterval(Self.finalWait)
+        // The final result ends the session from the recognizer's callback.
+        while session == current && isRecording && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        if session == current && isRecording { finish() }
+        return lastText
     }
 
-    @discardableResult
-    private func finish() -> String {
-        guard isRecording else { return "" }
+    private func finish() {
+        guard isRecording else { return }
         session += 1
         let text = VoiceFixes.apply(Self.clean(transcript))
+        lastText = text
         let callback = onFinish
         onFinish = nil
         cleanup()
-        if !text.isEmpty {
+        if text.isEmpty {
+            // Used to end silently, so it looked like the button did nothing.
+            error = "Не расслышал. Нажмите на микрофон и скажите ещё раз."
+        } else {
             AppLog.shared.add("Голос: «\(text)»")
             callback?(text)
         }
-        return text
     }
 
     /// Drops the trailing full stop and stray spaces the recognizer may add.
@@ -198,6 +230,7 @@ final class SpeechInput: ObservableObject {
         task = nil
         request = nil
         isRecording = false
+        isFinishing = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }

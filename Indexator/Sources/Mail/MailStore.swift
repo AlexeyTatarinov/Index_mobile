@@ -65,7 +65,7 @@ actor MailStore {
         try? Self.exec(handle, "ALTER TABLE messages ADD COLUMN links TEXT NOT NULL DEFAULT ''")
         try Self.exec(handle, """
             CREATE VIRTUAL TABLE IF NOT EXISTS mail_fts USING fts5(
-                id UNINDEXED, subject, sender, body, tokenize = 'unicode61 remove_diacritics 2'
+                id UNINDEXED, subject, sender, body, recipients, tokenize = 'unicode61 remove_diacritics 2'
             )
             """)
         try Self.exec(handle, """
@@ -77,22 +77,55 @@ actor MailStore {
                 PRIMARY KEY(message_id, idx)
             )
             """)
-        // v2: FTS text has ё folded to е (FTS5 only folds Latin diacritics). Rebuild once.
+        // v2: FTS text has ё folded to е (FTS5 only folds Latin diacritics).
+        // v3: recipients are searchable, glued attachment names ("AlexeyCV.pdf") are taken apart. Rebuild once.
         var version: Int32 = 0
         var vstmt: OpaquePointer?
         if sqlite3_prepare_v2(handle, "PRAGMA user_version", -1, &vstmt, nil) == SQLITE_OK, sqlite3_step(vstmt) == SQLITE_ROW {
             version = sqlite3_column_int(vstmt, 0)
         }
         sqlite3_finalize(vstmt)
-        if version < 2 {
+        if version < 3 {
             let fold = { (column: String) in "replace(replace(\(column), 'ё', 'е'), 'Ё', 'Е')" }
-            try Self.exec(handle, "DELETE FROM mail_fts")
-            try Self.exec(handle, """
-                INSERT INTO mail_fts(id, subject, sender, body)
-                SELECT id, \(fold("subject")), \(fold("sender")), \(fold("body || char(10) || replace(attachments, char(10), ' ')"))
-                FROM messages
-                """)
-            try Self.exec(handle, "PRAGMA user_version = 2")
+            var withFiles: [(rowid: Int64, attachments: String)] = []
+            var list: OpaquePointer?
+            if sqlite3_prepare_v2(handle, "SELECT rowid, attachments FROM messages WHERE attachments != ''", -1, &list, nil) == SQLITE_OK {
+                while sqlite3_step(list) == SQLITE_ROW {
+                    withFiles.append((sqlite3_column_int64(list, 0), sqlite3_column_text(list, 1).map { String(cString: $0) } ?? ""))
+                }
+            }
+            sqlite3_finalize(list)
+            try Self.exec(handle, "BEGIN")
+            do {
+                try Self.exec(handle, "DROP TABLE mail_fts")
+                try Self.exec(handle, """
+                    CREATE VIRTUAL TABLE mail_fts USING fts5(
+                        id UNINDEXED, subject, sender, body, recipients, tokenize = 'unicode61 remove_diacritics 2'
+                    )
+                    """)
+                try Self.exec(handle, "CREATE TEMP TABLE file_words(row INTEGER PRIMARY KEY, words TEXT NOT NULL)")
+                var insert: OpaquePointer?
+                if sqlite3_prepare_v2(handle, "INSERT INTO file_words(row, words) VALUES(?,?)", -1, &insert, nil) == SQLITE_OK {
+                    for item in withFiles {
+                        sqlite3_bind_int64(insert, 1, item.rowid)
+                        sqlite3_bind_text(insert, 2, Self.attachmentWords(item.attachments.split(separator: "\n").map(String.init)), -1, SQLITE_TRANSIENT)
+                        _ = sqlite3_step(insert)
+                        sqlite3_reset(insert)
+                    }
+                }
+                sqlite3_finalize(insert)
+                try Self.exec(handle, """
+                    INSERT INTO mail_fts(id, subject, sender, body, recipients)
+                    SELECT id, \(fold("subject")), \(fold("sender")), \(fold("body")) || char(10) || COALESCE(words, ''), \(fold("recipients"))
+                    FROM messages LEFT JOIN file_words ON row = messages.rowid
+                    """)
+                try Self.exec(handle, "DROP TABLE file_words")
+                try Self.exec(handle, "PRAGMA user_version = 3")
+                try Self.exec(handle, "COMMIT")
+            } catch {
+                try? Self.exec(handle, "ROLLBACK")
+                throw error
+            }
         }
         // Load ids and dates (cheap) so sync can skip what is already here.
         var stmt: OpaquePointer?
@@ -130,14 +163,20 @@ actor MailStore {
                 bind(stmt, 11, Self.encode(m.links))
                 try step(stmt)
             }
-            try withStatement("INSERT INTO mail_fts(id, subject, sender, body) VALUES(?,?,?,?)") { stmt in
+            try withStatement("INSERT INTO mail_fts(id, subject, sender, body, recipients) VALUES(?,?,?,?,?)") { stmt in
                 bind(stmt, 1, m.id); bind(stmt, 2, MailQuery.fold(m.subject)); bind(stmt, 3, MailQuery.fold(m.sender))
-                bind(stmt, 4, MailQuery.fold(m.body + (m.attachments.isEmpty ? "" : "\n" + m.attachments.joined(separator: " "))))
+                bind(stmt, 4, MailQuery.fold(m.body) + (m.attachments.isEmpty ? "" : "\n" + Self.attachmentWords(m.attachments)))
+                bind(stmt, 5, MailQuery.fold(m.recipients))
                 try step(stmt)
             }
             knownIds.insert(m.id)
             if let d = m.date { dates[m.id] = d.timeIntervalSince1970 }
         }
+    }
+
+    /// Attachment names as they are, plus their glued words apart.
+    private static func attachmentWords(_ names: [String]) -> String {
+        names.map { MailQuery.fold($0) + " " + DocumentRelevance.nameWords($0).sorted().joined(separator: " ") }.joined(separator: " ")
     }
 
     func deleteAll() {
@@ -220,7 +259,8 @@ actor MailStore {
 
     /// Hybrid search: FTS5 words + embedding similarity, fused by reciprocal rank.
     /// `queryVector` is nil when no embedder is available.
-    func search(words: [String], queryVector: [Float]?, model: String?, filter: DateFilter?, limit: Int = 30) -> [MailHit] {
+    func search(words: [String], queryVector: [Float]?, model: String?, filter: DateFilter?,
+                hints: [String] = [], newestFirst: Bool = false, sentFirst: Bool = false, limit: Int = 30) -> [MailHit] {
         let calendar = Calendar.current
         func allowed(_ id: String) -> Bool {
             guard let filter else { return true }
@@ -239,6 +279,7 @@ actor MailStore {
 
         var semantic: [String] = []
         var best: [String: Float] = [:]
+        var threshold = MailQuery.strongSemantic
         if let queryVector, let model {
             loadVectorsIfNeeded(model: model)
             if dimension == queryVector.count, !chunkOwner.isEmpty {
@@ -247,6 +288,8 @@ actor MailStore {
                     let id = chunkOwner[row]
                     if score > best[id] ?? -1 { best[id] = score }
                 }
+                threshold = best.count >= DocumentRelevance.semanticMinSamples
+                    ? DocumentRelevance.semanticThreshold(scores: Array(best.values)) : MailQuery.strongSemantic
                 let ranked = best.filter { allowed($0.key) }.sorted { $0.value > $1.value }
                 if let top = ranked.first?.value {
                     // e5 similarities are compressed (most emails score 0.75-0.85), so only a
@@ -258,7 +301,7 @@ actor MailStore {
             }
         }
 
-        if terms.isEmpty && queryVector == nil {
+        if terms.isEmpty && (queryVector == nil || filter != nil || newestFirst) {
             // Only a date (or nothing): newest first.
             let ids = dates.filter { allowed($0.key) }.sorted { $0.value > $1.value }.prefix(limit).map(\.key)
             return hits(for: ids, scores: [:], textMatches: [])
@@ -286,26 +329,64 @@ actor MailStore {
             }
         }
         for id in textSet.intersection(semanticSet) where fused[id] != nil { fused[id, default: 0] += 1 }
-        let top = fused.sorted { $0.value > $1.value }.prefix(limit).map(\.key)
+        // Nothing has the words: the few closest by meaning, marked as such on the card.
+        if fused.isEmpty {
+            for (rank, id) in semantic.prefix(MailQuery.similarLimit).enumerated() where (best[id] ?? 0) >= threshold {
+                fused[id] = 0.1 / Double(1 + rank)
+            }
+        }
+        // Hints from a longer sentence («в игровую компанию») and «отправлял» lift, never hide.
+        if !hints.isEmpty {
+            let groups = MailQuery.termGroups(from: hints)
+            for group in groups {
+                for id in ftsMatches(terms: [group], all: true, limit: 1000) where fused[id] != nil { fused[id, default: 0] += 0.5 / Double(groups.count) }
+            }
+        }
+        if sentFirst {
+            for id in fused.keys where isSent(id) { fused[id, default: 0] += 2 }
+        }
+        let top: [String]
+        if newestFirst {
+            // Words first, then dates: a chance similar email must not lead because it is new.
+            top = fused.keys.sorted {
+                let a = textSet.contains($0), b = textSet.contains($1)
+                if a != b { return a }
+                if sentFirst, isSent($0) != isSent($1) { return isSent($0) }
+                return (dates[$0] ?? 0) > (dates[$1] ?? 0)
+            }.prefix(limit).map { $0 }
+        } else {
+            top = fused.sorted { $0.value > $1.value }.prefix(limit).map(\.key)
+        }
         return hits(for: top, scores: best, textMatches: textSet)
     }
 
     /// Ids whose subject/sender/body contain the terms (as prefixes), best first.
     /// bm25 weights: subject 5, sender 3, body 1.
     /// Each group is one query word with its synonyms: any of them counts for that word.
-    private func ftsMatches(terms: [[String]], all: Bool) -> [String] {
+    private func ftsMatches(terms: [[String]], all: Bool, limit: Int = 200) -> [String] {
         guard !terms.isEmpty else { return [] }
         let match = terms.map { group in
-            "(" + group.map { "\"\($0)\"*" }.joined(separator: " OR ") + ")"
+            "(" + group.map(DocumentRelevance.ftsTerm).joined(separator: " OR ") + ")"
         }.joined(separator: all ? " AND " : " OR ")
         var ids: [String] = []
-        try? withStatement("SELECT id FROM mail_fts WHERE mail_fts MATCH ? ORDER BY bm25(mail_fts, 0.0, 5.0, 3.0, 1.0) LIMIT 200") { stmt in
+        try? withStatement("SELECT id FROM mail_fts WHERE mail_fts MATCH ? ORDER BY bm25(mail_fts, 0.0, 5.0, 3.0, 1.0, 2.0) LIMIT \(limit)") { stmt in
             bind(stmt, 1, match)
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let c = sqlite3_column_text(stmt, 0) { ids.append(String(cString: c)) }
             }
         }
         return ids
+    }
+
+    private func isSent(_ id: String) -> Bool {
+        var sent = false
+        try? withStatement("SELECT labels FROM messages WHERE id = ?") { stmt in
+            bind(stmt, 1, id)
+            if sqlite3_step(stmt) == SQLITE_ROW, let c = sqlite3_column_text(stmt, 0) {
+                sent = String(cString: c).split(separator: ",").contains("SENT")
+            }
+        }
+        return sent
     }
 
     private func hits(for ids: [String], scores: [String: Float], textMatches: Set<String>) -> [MailHit] {

@@ -71,14 +71,32 @@ final class DocumentEngine: ObservableObject {
     private var embedder: TextEmbedder?
     private var indexTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
-    private var searchTask: Task<Void, Never>?
     private var resolvedFolders: [Int64: URL] = [:]
     private let worker = DispatchQueue(label: "indexator.docs", qos: .userInitiated)
+    /// Queries do not wait for a long PDF being read on `worker`; the model has its own lock.
+    private let queryWorker = DispatchQueue(label: "indexator.docs.query", qos: .userInitiated)
+    /// Bumped by every search, so a slow old one cannot overwrite a newer one's results.
+    private var searchToken = 0
     private let log = AppLog.shared
+
+    /// Part of the stored model name: a change makes every document re-embedded once.
+    /// "+name": passages start with the file name and are short enough to fit the model whole.
+    private static let passageFormat = "+name"
+    /// 256 tokens hold about 870 Russian characters; the name and the prefix take their share.
+    nonisolated private static let chunkChars = 760
+    /// A file that could not be read is tried again after this many seconds.
+    private static let retryAfter: Double = 3600
+
+    /// What the model sees: the name often says what the text does not ("CV", "Договор").
+    nonisolated static func passage(name: String, text: String) -> String {
+        let title = (name as NSString).deletingPathExtension
+            .replacingOccurrences(of: "[_\\-.]+", with: " ", options: .regularExpression)
+        return String(title.prefix(80)) + "\n" + text
+    }
 
     private init() {
         do {
-            store = try DocumentStore(embedderName: TextEmbedder.modelName)
+            store = try DocumentStore(embedderName: TextEmbedder.modelName + Self.passageFormat)
             refreshState()
         } catch {
             lastError = error.localizedDescription
@@ -345,7 +363,9 @@ final class DocumentEngine: ObservableObject {
                 folderScanInfo[folder.id] = "нет доступа: убери папку и добавь заново"
                 continue
             }
-            let scan = await onWorkerSafe { Self.listFiles(base: base, isDirectory: folder.isDirectory, excluded: excluded, excludedFolders: excludedFolders, maxBytes: maxBytes) }
+            let known = Dictionary(store.documents(folderId: folder.id).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+            let indexed = Set(known.values.filter { $0.embedded && !$0.failed }.map(\.path))
+            let scan = await onWorkerSafe { Self.listFiles(base: base, indexed: indexed, isDirectory: folder.isDirectory, excluded: excluded, excludedFolders: excludedFolders, maxBytes: maxBytes) }
             let files = scan.files, waiting = scan.waiting
             pendingCount += waiting
             var info = "просмотрено \(scan.seen), документов \(files.count)"
@@ -353,15 +373,19 @@ final class DocumentEngine: ObservableObject {
             if let error = scan.error { info += ", ошибка: \(error)" }
             folderScanInfo[folder.id] = info
             log.add("Папка «\(folder.name)»: \(info)")
-            let known = Dictionary(store.documents(folderId: folder.id).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-            let present = Set(files.map(\.path))
-            for doc in known.values where !present.contains(doc.path) {
-                store.deleteDocument(id: doc.id, updateMemory: true)
-                removed += 1
+            // Only files that are really gone leave the index. A file iOS moved to iCloud to free
+            // space is still there, and a scan that hit an error has not seen everything.
+            if scan.isComplete {
+                let present = Set(files.map(\.path)).union(scan.inCloud)
+                for doc in known.values where !present.contains(doc.path) {
+                    store.deleteDocument(id: doc.id, updateMemory: true)
+                    removed += 1
+                }
             }
             for file in files {
                 if let doc = known[file.path], doc.size == file.size, abs(doc.modified - file.modified) < 1,
-                   doc.embedded || embedder == nil {
+                   doc.embedded || embedder == nil,
+                   !doc.failed || Date().timeIntervalSince1970 - doc.indexed < Self.retryAfter {
                     continue
                 }
                 todo.append((folder, file))
@@ -387,25 +411,28 @@ final class DocumentEngine: ObservableObject {
             if let deadline, Date() >= deadline { break }
             currentFile = file.path.isEmpty ? folder.name : file.path
             let result = await onWorkerSafe { () -> (ExtractedDocument?, [NewChunk], String?, Double) in
+                let fileName = file.url.lastPathComponent
+                var extracted: ExtractedDocument?
+                var failure: String?
                 do {
-                    let extracted = try Self.coordinatedExtract(file.url, allowOCR: useOCR)
-                    var pieces = TextChunker.chunks(from: extracted.pages)
-                    if pieces.isEmpty && !DocumentTextExtractor.imageExtensions.contains(file.url.pathExtension.lowercased()) {
-                        // No readable text (iWork, old .doc, empty scan): still findable by its name and folder.
-                        let title = (file.url.lastPathComponent as NSString).deletingPathExtension
-                        let place = (file.path as NSString).deletingLastPathComponent
-                        pieces = [TextChunk(page: nil, text: place.isEmpty ? title : "\(title) — \(place)")]
-                    }
-                    let t0 = CFAbsoluteTimeGetCurrent()
-                    var chunks: [NewChunk] = []
-                    for piece in pieces {
-                        let vector = try? embedder?.embed(passage: piece.text)
-                        chunks.append(NewChunk(page: piece.page, text: piece.text, vector: vector))
-                    }
-                    return (extracted, chunks, nil, CFAbsoluteTimeGetCurrent() - t0)
+                    extracted = try Self.coordinatedExtract(file.url, allowOCR: useOCR)
                 } catch {
-                    return (nil, [], error.localizedDescription, 0)
+                    failure = error.localizedDescription
                 }
+                var pieces = TextChunker.chunks(from: extracted?.pages ?? [], targetChars: Self.chunkChars)
+                if pieces.isEmpty {
+                    // No readable text (locked, damaged, an empty scan): still found by its name and folder.
+                    let title = (fileName as NSString).deletingPathExtension
+                    let place = (file.path as NSString).deletingLastPathComponent
+                    pieces = [TextChunk(page: nil, text: place.isEmpty ? title : "\(title) — \(place)")]
+                }
+                let t0 = CFAbsoluteTimeGetCurrent()
+                var chunks: [NewChunk] = []
+                for piece in pieces {
+                    let vector = autoreleasepool { try? embedder?.embed(passage: Self.passage(name: fileName, text: piece.text)) }
+                    chunks.append(NewChunk(page: piece.page, text: piece.text, vector: vector))
+                }
+                return (extracted, chunks, failure, CFAbsoluteTimeGetCurrent() - t0)
             }
             let (extracted, chunks, error, seconds) = result
             embedSeconds += seconds
@@ -419,7 +446,8 @@ final class DocumentEngine: ObservableObject {
             do {
                 try store.saveDocument(folderId: folder.id, path: file.path, name: name, size: file.size,
                                        modified: file.modified, chunks: chunks,
-                                       usedOCR: extracted?.usedOCR ?? false, error: error)
+                                       usedOCR: extracted?.usedOCR ?? false, error: error,
+                                       kind: extracted.flatMap { DocumentKind.detect($0.fullText) })
             } catch {
                 log.add("Не записал «\(name)»: \(error.localizedDescription)")
             }
@@ -442,31 +470,46 @@ final class DocumentEngine: ObservableObject {
         let waiting: Int
         let seen: Int
         let error: String?
+        /// Paths of files that are in iCloud only.
+        var inCloud: Set<String> = []
+        /// False when the walk stopped early or skipped something.
+        var isComplete = true
     }
 
-    nonisolated private static func listFiles(base: URL, isDirectory: Bool, excluded: Set<String>, excludedFolders: Set<String>, maxBytes: Int64) -> FolderScan {
+    nonisolated private static func listFiles(base: URL, indexed: Set<String>, isDirectory: Bool, excluded: Set<String>, excludedFolders: Set<String>, maxBytes: Int64) -> FolderScan {
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey,
                                       .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]
         var waiting = 0, seen = 0
+        var inCloud: Set<String> = []
+        /// Asks iCloud for a file, unless it was indexed before iOS moved it there.
+        func request(_ url: URL, path: String) {
+            inCloud.insert(path)
+            if indexed.contains(path) { return }
+            try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+            waiting += 1
+        }
         var firstError: String?
         func supported(_ url: URL) -> Bool {
             DocumentTextExtractor.isSupported(url) && !excluded.contains(url.pathExtension.lowercased())
         }
         func entry(_ url: URL, path: String) -> FileEntry? {
-            guard supported(url), let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { return nil }
+            guard supported(url), let values = try? url.resourceValues(forKeys: Set(keys)) else { return nil }
+            // Pages and Keynote files are sometimes folders that look like one file.
+            let isPackage = values.isDirectory == true && DocumentTextExtractor.iWorkExtensions.contains(url.pathExtension.lowercased())
+            guard values.isRegularFile == true || isPackage else { return nil }
             if values.isUbiquitousItem == true, let status = values.ubiquitousItemDownloadingStatus, status == .notDownloaded {
-                try? FileManager.default.startDownloadingUbiquitousItem(at: url)
-                waiting += 1
+                request(url, path: path)
                 return nil
             }
-            let size = Int64(values.fileSize ?? 0)
+            let size = isPackage ? 1 : Int64(values.fileSize ?? 0)
             guard size > 0, size <= maxBytes else { return nil }
             return FileEntry(url: url, path: path, size: size,
                              modified: values.contentModificationDate?.timeIntervalSince1970 ?? 0)
         }
         if !isDirectory {
             let one = entry(base, path: "").map { [$0] } ?? []
-            return FolderScan(files: one, waiting: waiting, seen: 1, error: nil)
+            let reachable = (try? base.checkResourceIsReachable()) == true
+            return FolderScan(files: one, waiting: waiting, seen: 1, error: nil, inCloud: inCloud, isComplete: reachable)
         }
         // Hidden files are skipped by hand: iCloud placeholders (".name.pdf.icloud") are hidden too.
         guard let enumerator = FileManager.default.enumerator(
@@ -475,8 +518,15 @@ final class DocumentEngine: ObservableObject {
                 if firstError == nil { firstError = "\(url.lastPathComponent): \(error.localizedDescription)" }
                 return true
             }
-        ) else { return FolderScan(files: [], waiting: 0, seen: 0, error: "папка не открылась") }
+        ) else { return FolderScan(files: [], waiting: 0, seen: 0, error: "папка не открылась", isComplete: false) }
         let basePath = base.standardizedFileURL.path
+        func relative(_ url: URL) -> String {
+            var path = url.standardizedFileURL.path
+            if path.hasPrefix(basePath) { path = String(path.dropFirst(basePath.count)) }
+            while path.hasPrefix("/") { path.removeFirst() }
+            return path
+        }
+        var truncated = false
         var result: [FileEntry] = []
         for case let url as URL in enumerator {
             seen += 1
@@ -488,24 +538,21 @@ final class DocumentEngine: ObservableObject {
                     let realName = String(name.dropFirst().dropLast(".icloud".count))
                     let real = url.deletingLastPathComponent().appendingPathComponent(realName)
                     if supported(real) {
-                        try? FileManager.default.startDownloadingUbiquitousItem(at: real)
-                        waiting += 1
+                        request(real, path: relative(real))
                     }
                 }
                 if isDir { enumerator.skipDescendants() }
                 continue
             }
-            if isDir {
+            if isDir && !DocumentTextExtractor.iWorkExtensions.contains(url.pathExtension.lowercased()) {
                 if excludedFolders.contains(name.lowercased()) { enumerator.skipDescendants() }
                 continue
             }
-            var path = url.standardizedFileURL.path
-            if path.hasPrefix(basePath) { path = String(path.dropFirst(basePath.count)) }
-            while path.hasPrefix("/") { path.removeFirst() }
-            if let e = entry(url, path: path) { result.append(e) }
-            if result.count >= 20_000 { break }
+            if let e = entry(url, path: relative(url)) { result.append(e) }
+            if result.count >= 20_000 { truncated = true; break }
         }
-        return FolderScan(files: result, waiting: waiting, seen: seen, error: firstError)
+        return FolderScan(files: result, waiting: waiting, seen: seen, error: firstError,
+                          inCloud: inCloud, isComplete: firstError == nil && !truncated)
     }
 
     /// Reads through NSFileCoordinator, so files kept by a file provider (iCloud Drive,
@@ -541,14 +588,15 @@ final class DocumentEngine: ObservableObject {
 
     /// Searches documents with the user's raw query (Russian or English, no translation).
     func search(_ query: String) async {
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let store, !text.isEmpty else {
-            results = []
-            lastQueryInfo = nil
-            return
-        }
+        searchToken += 1
+        let token = searchToken
+        let request = SearchRequest.parse(query)
+        let text = request.original
+        // The previous query's documents must not stay under the new one while this runs.
+        results = []
+        lastQueryInfo = nil
+        guard let store, !text.isEmpty else { return }
         guard stats.chunks > 0 else {
-            results = []
             if userFolders.isEmpty {
                 lastQueryInfo = "папки не подключены (Настройки → Документы)"
             } else if isIndexing {
@@ -559,60 +607,124 @@ final class DocumentEngine: ObservableObject {
             return
         }
         await loadEmbedderIfNeeded()
+        guard token == searchToken else { return }
         let embedder = self.embedder
         let start = CFAbsoluteTimeGetCurrent()
 
         // Meaning: cosine similarity of the query with every chunk.
         var scoreOf: [Int64: Float] = [:]
         var semantic: [(Int64, Float)] = []
-        if let embedder, store.vectorCount > 0 {
-            let ids = store.vectorChunkIds
-            let matrix = store.vectors
-            let rows = store.vectorCount
+        var threshold = DocumentRelevance.semanticOnlyMinScore
+        if let embedder, store.vectorCount > 0, !request.words.isEmpty {
             // Short queries also carry their synonyms, so «резюме» lands near English CVs.
-            let meaningText = QuerySynonyms.expandedText(text)
-            if let vector = try? await onWorker({ try embedder.embed(query: meaningText) }) {
-                let scores = await onWorkerSafe { VectorMath.scores(query: vector, matrix: matrix, rows: rows) }
+            let meaningText = QuerySynonyms.expandedText(request.text)
+            let vector = await withCheckedContinuation { continuation in
+                queryWorker.async { continuation.resume(returning: try? embedder.embed(query: meaningText)) }
+            }
+            guard token == searchToken else { return }
+            if let vector {
+                // Indexing may have added chunks meanwhile: take ids and vectors together.
+                let ids = store.vectorChunkIds
+                let matrix = store.vectors
+                let rows = store.vectorCount
+                let scores = await withCheckedContinuation { continuation in
+                    queryWorker.async { continuation.resume(returning: VectorMath.scores(query: vector, matrix: matrix, rows: rows)) }
+                }
+                guard token == searchToken else { return }
                 for (i, s) in scores.enumerated() { scoreOf[ids[i]] = s }
+                threshold = DocumentRelevance.semanticThreshold(scores: scores)
                 let order = scores.indices.sorted { scores[$0] > scores[$1] }
                 semantic = order.prefix(50).map { (ids[$0], scores[$0]) }
             }
         }
 
         // Words: a document counts only when its text, name or path holds most query words
-        // (all of them for short queries). Meaning only orders these and adds a few sure hits.
-        let groups = DocumentRelevance.termGroups(text)
-        let ownWords = text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
-        let words = ownWords + ownWords.flatMap { QuerySynonyms.alternatives(for: $0) }
-        let keyword = store.keywordMatches(words: words, limit: 1000)
-        let byName = store.documentTermMatches(terms: groups.flatMap { $0 })
-        var candidates = keyword + byName
+        // (all of them for short queries). Hints from a longer sentence only order the results.
+        let groups = DocumentRelevance.termGroups(words: request.words)
+        let hintGroups = DocumentRelevance.termGroups(words: request.hints)
+        let words = request.words + request.hints + request.words.flatMap { QuerySynonyms.alternatives(for: $0) }
+        let names = store.names()
+        let nameOf = Dictionary(names.map { ($0.documentId, $0) }, uniquingKeysWith: { a, _ in a })
+        var candidates = store.keywordMatches(terms: groups.flatMap { $0 }, limit: 1000)
+        if !hintGroups.isEmpty { candidates += store.keywordMatches(terms: hintGroups.flatMap { $0 }, limit: 300) }
+        for entry in names where (request.kind != nil && entry.kind == request.kind)
+            || DocumentRelevance.coverage(groups: groups, in: entry.name.union(entry.path)) > 0 {
+            candidates.append(entry.firstChunk)
+        }
+        // Only a date or «последние документы»: everything that fits, newest first.
+        let onlyOrder = groups.isEmpty && (request.dateFilter != nil || request.newestFirst)
+        if onlyOrder { candidates += names.sorted { $0.modified > $1.modified }.prefix(300).map(\.firstChunk) }
         candidates += semantic.map(\.0)
         var unique = Set<Int64>()
         candidates = candidates.filter { unique.insert($0).inserted }
         let infos = store.chunkInfo(ids: candidates)
 
-        struct Pick { let chunk: Int64; let coverage: Double; let score: Float; let textMatch: Bool }
+        struct Pick {
+            let document: Int64
+            let chunk: Int64
+            /// 3: the name says it, 2: recognized by content, 1: the words are in the text, 0: meaning only.
+            let tier: Int
+            let hints: Double
+            let score: Float
+            let modified: Double
+        }
         var docWords: [Int64: Set<Substring>] = [:]
         var bestChunk: [Int64: (chunk: Int64, coverage: Double, score: Float)] = [:]
         for id in candidates {
             guard let info = infos[id] else { continue }
-            let chunkWords = DocumentRelevance.words(info.text + " " + info.name + " " + info.path)
+            let chunkWords = DocumentRelevance.words(info.text)
             docWords[info.documentId, default: []].formUnion(chunkWords)
-            let cov = DocumentRelevance.coverage(groups: groups, in: chunkWords)
+            let cov = DocumentRelevance.coverage(groups: groups + hintGroups, in: chunkWords)
             let score = scoreOf[id] ?? 0
             if let cur = bestChunk[info.documentId], (cur.coverage, cur.score) >= (cov, score) { continue }
             bestChunk[info.documentId] = (id, cov, score)
         }
         var picks: [Pick] = []
         for (docId, best) in bestChunk {
-            let words = docWords[docId] ?? []
-            let isText = DocumentRelevance.isTextMatch(groups: groups, words: words)
-            picks.append(Pick(chunk: best.chunk, coverage: DocumentRelevance.coverage(groups: groups, in: words), score: best.score, textMatch: isText))
+            let entry = nameOf[docId]
+            let nameWords = (entry?.name ?? []).union(entry?.path ?? [])
+            let all = (docWords[docId] ?? []).union(nameWords)
+            let tier: Int
+            if DocumentRelevance.isTextMatch(groups: groups, words: nameWords) {
+                tier = 3
+            } else if let kind = request.kind, entry?.kind == kind {
+                tier = 2
+            } else if onlyOrder || DocumentRelevance.isTextMatch(groups: groups, words: all) {
+                tier = 1
+            } else {
+                tier = 0
+            }
+            if tier == 0 && best.score < threshold { continue }
+            picks.append(Pick(document: docId, chunk: best.chunk, tier: tier,
+                              hints: DocumentRelevance.coverage(groups: hintGroups, in: all),
+                              score: best.score, modified: entry?.modified ?? 0))
         }
-        let textPicks = picks.filter(\.textMatch).sorted { ($0.coverage, $0.score) > ($1.coverage, $1.score) }
-        let semanticPicks = picks
-            .filter { !$0.textMatch && $0.score >= DocumentRelevance.semanticOnlyMinScore }
+        // A date narrows the list when something fits it: by the file's date, or by the year in its name.
+        var dateNote: String?
+        if let filter = request.dateFilter {
+            let year = filter.year.map { Substring(String($0)) }
+            let dated = picks.filter { pick in
+                if filter.matches(Date(timeIntervalSince1970: pick.modified)) { return true }
+                guard let year, let entry = nameOf[pick.document] else { return false }
+                return entry.name.contains(year) || entry.path.contains(year)
+            }
+            if dated.isEmpty && !picks.isEmpty && !onlyOrder {
+                dateNote = "за период «\(filter.label)» нет, показаны все"
+            } else {
+                picks = dated
+                dateNote = "фильтр: \(filter.label)"
+            }
+        }
+        // For a kind of document a file recognized by content is as good as one named so.
+        func rank(_ p: Pick) -> Int { request.kind != nil && p.tier == 2 ? 3 : p.tier }
+        let textPicks = picks.filter { $0.tier > 0 }.sorted { a, b in
+            if rank(a) != rank(b) { return rank(a) > rank(b) }
+            if request.newestFirst || onlyOrder { return a.modified > b.modified }
+            return (a.hints, a.tier, a.score) > (b.hints, b.tier, b.score)
+        }
+        // Next to documents that do have the words, a guess by meaning must be a strong one.
+        let guessFloor = textPicks.isEmpty ? threshold : max(threshold, DocumentRelevance.semanticOnlyMinScore)
+        let semanticPicks = picks.filter { $0.tier == 0 && $0.score >= guessFloor }
             .sorted { $0.score > $1.score }
             .prefix(DocumentRelevance.semanticOnlyLimit)
         let ranked = textPicks + semanticPicks
@@ -636,7 +748,7 @@ final class DocumentEngine: ObservableObject {
                 page: info.page,
                 date: info.modified > 0 ? Date(timeIntervalSince1970: info.modified) : nil,
                 score: pick.score,
-                textMatch: pick.textMatch,
+                textMatch: pick.tier > 0,
                 fileURL: url,
                 contentType: UTType(filenameExtension: ext)?.identifier
             ))
@@ -645,7 +757,8 @@ final class DocumentEngine: ObservableObject {
 
         var info = ["Документы: \(hits.count)"]
         if embedder == nil { info.append("только по словам") }
-        if let top = semantic.first?.1 { info.append(String(format: "лучший %.2f", top)) }
+        if let top = semantic.first?.1 { info.append(String(format: "лучший %.2f, порог %.2f", top, threshold)) }
+        if let dateNote { info.append(dateNote) }
         info.append("по словам: \(textPicks.count), по смыслу: \(semanticPicks.count)")
         info.append(String(format: "%.0f мс", (CFAbsoluteTimeGetCurrent() - start) * 1000))
         lastQueryInfo = info.joined(separator: " · ")
@@ -653,6 +766,7 @@ final class DocumentEngine: ObservableObject {
     }
 
     func clearResults() {
+        searchToken += 1
         results = []
         lastQueryInfo = nil
     }

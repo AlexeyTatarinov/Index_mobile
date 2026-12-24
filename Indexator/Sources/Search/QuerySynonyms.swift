@@ -20,6 +20,7 @@ enum QuerySynonyms {
         ["налог", "налоги", "tax", "taxes", "impuesto", "impôt"],
         ["зарплата", "salary", "payslip", "nómina", "salaire"],
         ["аренда", "rent", "lease", "rental", "alquiler", "loyer"],
+        ["оплата", "платёж", "платежи", "платежа", "плата", "плату", "платы", "платой", "payment", "pago", "paiement"],
         ["диплом", "diploma", "degree", "título"],
         ["сертификат", "certificate", "certificado", "certificat"],
         ["справка", "certificate", "statement"],

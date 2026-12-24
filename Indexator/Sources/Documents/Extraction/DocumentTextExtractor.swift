@@ -46,12 +46,14 @@ enum DocumentTextExtractor {
     static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "tiff", "webp"]
 
     static let supportedExtensions: Set<String> =
-        plainTextExtensions.union(htmlExtensions).union(imageExtensions).union(["pdf", "rtf", "docx"])
+        plainTextExtensions.union(htmlExtensions).union(imageExtensions).union(["pdf", "rtf", "docx", "doc"]).union(iWorkExtensions)
             .union(officeZipExtensions).union(nameOnlyExtensions)
     /// Zipped XML formats whose text is read directly: Excel, PowerPoint, OpenDocument, EPUB.
     static let officeZipExtensions: Set<String> = ["xlsx", "pptx", "odt", "ods", "odp", "epub"]
-    /// Formats without a text reader here (old binary Office, iWork): found by file name only.
-    static let nameOnlyExtensions: Set<String> = ["doc", "xls", "ppt", "pages", "numbers", "key"]
+    /// Formats without a text reader here (old binary Excel and PowerPoint): found by file name only.
+    static let nameOnlyExtensions: Set<String> = ["xls", "ppt"]
+    /// Apple's formats: the text is read from the preview picture inside, usually the first page.
+    static let iWorkExtensions: Set<String> = ["pages", "numbers", "key"]
 
     /// Text files are read up to this many bytes.
     static let maxTextBytes = 20 * 1024 * 1024
@@ -98,6 +100,12 @@ enum DocumentTextExtractor {
         if officeZipExtensions.contains(ext) {
             return single(try extractZippedXML(url, ext: ext))
         }
+        if ext == "doc" {
+            return single(try extractDoc(url))
+        }
+        if iWorkExtensions.contains(ext) {
+            return try extractIWorkPreview(url, allowOCR: allowOCR)
+        }
         if nameOnlyExtensions.contains(ext) {
             return ExtractedDocument(pages: [], usedOCR: false)
         }
@@ -124,6 +132,10 @@ enum DocumentTextExtractor {
         guard let document = PDFDocument(url: url) else {
             throw DocumentExtractionError.unreadable(fileName: name)
         }
+        return try extractPDF(document, name: name, allowOCR: allowOCR)
+    }
+
+    private static func extractPDF(_ document: PDFDocument, name: String, allowOCR: Bool) throws -> ExtractedDocument {
         if document.isLocked && !document.unlock(withPassword: "") {
             throw DocumentExtractionError.locked(fileName: name)
         }
@@ -177,6 +189,10 @@ enum DocumentTextExtractor {
 
     private static func loadImage(_ url: URL, maxPixelSize: Int) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return loadImage(source, maxPixelSize: maxPixelSize)
+    }
+
+    private static func loadImage(_ source: CGImageSource, maxPixelSize: Int) -> CGImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
@@ -222,6 +238,7 @@ enum DocumentTextExtractor {
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["ru-RU", "en-US"]
         request.usesLanguageCorrection = true
+        request.minimumTextHeight = 0.005
 
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         do {
@@ -336,6 +353,53 @@ enum DocumentTextExtractor {
             return String(Character(scalar))
         }
         return namedEntities[body]
+    }
+
+    // MARK: - Old Word and iWork
+
+    private static func extractDoc(_ url: URL) throws -> String {
+        let name = url.lastPathComponent
+        guard let data = try? Data(contentsOf: url) else { throw DocumentExtractionError.unreadable(fileName: name) }
+        // Files named .doc are often RTF or a renamed .docx.
+        if data.starts(with: Data("{\\rtf".utf8)) {
+            let attributed = try? NSAttributedString(
+                data: data, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil)
+            return attributed?.string ?? ""
+        }
+        if data.starts(with: [0x50, 0x4B]) { return try extractDocx(url) }
+        do {
+            return try WordBinaryReader.text(from: data)
+        } catch WordBinaryReader.ReadError.encrypted {
+            throw DocumentExtractionError.locked(fileName: name)
+        } catch {
+            return ""   // Word 6/95 or something else: still found by its name
+        }
+    }
+
+    /// Pages, Numbers and Keynote keep a preview (PDF in older files, JPEG in newer ones).
+    /// The file is a zip or, in some folders, a package directory.
+    private static func extractIWorkPreview(_ url: URL, allowOCR: Bool) throws -> ExtractedDocument {
+        let pdfs = ["QuickLook/Preview.pdf"], images = ["preview.jpg", "QuickLook/Thumbnail.jpg"]
+        let isPackage = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        let zip = isPackage ? nil : try? ZipReader(url: url)
+        func part(_ path: String) -> Data? {
+            if isPackage { return try? Data(contentsOf: url.appendingPathComponent(path)) }
+            return (try? zip?.data(named: path)) ?? nil
+        }
+        for path in pdfs {
+            if let data = part(path), let document = PDFDocument(data: data) {
+                let result = try extractPDF(document, name: url.lastPathComponent, allowOCR: allowOCR)
+                if !result.pages.isEmpty { return result }
+            }
+        }
+        guard allowOCR else { return ExtractedDocument(pages: [], usedOCR: false) }
+        for path in images {
+            if let data = part(path), let source = CGImageSourceCreateWithData(data as CFData, nil),
+               let image = loadImage(source, maxPixelSize: 2048) {
+                return single(recognizeText(in: image), usedOCR: true)
+            }
+        }
+        return ExtractedDocument(pages: [], usedOCR: false)
     }
 
     // MARK: - DOCX

@@ -35,6 +35,8 @@ struct StoredDocument {
     let size: Int64
     let modified: Double
     let embedded: Bool
+    let failed: Bool
+    let indexed: Double
 }
 
 struct NewChunk {
@@ -63,10 +65,10 @@ final class DocumentStore {
     private(set) var vectors: [Float] = []
     private(set) var dimension = 0
 
-    init(embedderName: String) throws {
+    init(embedderName: String, directory: URL? = nil) throws {
         self.embedderName = embedderName
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let directory = base.appendingPathComponent("Index", isDirectory: true)
+        let directory = directory ?? base.appendingPathComponent("Index", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let path = directory.appendingPathComponent("docs.sqlite").path
         if sqlite3_open(path, &db) != SQLITE_OK {
@@ -110,6 +112,9 @@ final class DocumentStore {
                 text, tokenize = 'unicode61 remove_diacritics 2'
             );
             """)
+        // Added in build 18; fails harmlessly when the column exists.
+        try? exec("ALTER TABLE documents ADD COLUMN kind TEXT")
+        try migrate()
         // A different embedding model makes stored vectors useless: drop them and re-embed.
         if metaValue("embedder") != embedderName {
             try exec("UPDATE chunks SET vector = NULL; UPDATE documents SET embedded = 0;")
@@ -123,6 +128,53 @@ final class DocumentStore {
     }
 
     var vectorCount: Int { vectorChunkIds.count }
+
+    // MARK: - Migration
+
+    /// Brings texts stored by older builds up to date without reading the files again.
+    private func migrate() throws {
+        // FTS5 folds case but not "ё": word search text is stored with "е" since build 18.
+        if metaValue("ftsFold") != "1" {
+            try exec("""
+                BEGIN;
+                DELETE FROM chunk_text;
+                INSERT INTO chunk_text(rowid, text)
+                SELECT c.id, replace(replace(d.name || char(10) || c.text, 'ё', 'е'), 'Ё', 'Е')
+                FROM chunks c JOIN documents d ON d.id = c.doc_id;
+                COMMIT;
+                """)
+            setMeta("ftsFold", "1")
+        }
+        let version = String(DocumentKind.version)
+        if metaValue("kindVersion") != version {
+            var texts: [Int64: String] = [:]
+            // The first chunks of each document are enough to tell a CV.
+            try withStatement("SELECT doc_id, text FROM chunks ORDER BY id") { stmt in
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let id = sqlite3_column_int64(stmt, 0)
+                    if texts[id, default: ""].count < 12_000 { texts[id, default: ""] += columnText(stmt, 1) + "\n" }
+                }
+            }
+            try exec("BEGIN; UPDATE documents SET kind = NULL;")
+            for (id, text) in texts {
+                if let kind = DocumentKind.detect(text) { setKind(kind, documentId: id) }
+            }
+            try exec("COMMIT")
+            setMeta("kindVersion", version)
+        }
+    }
+
+    private func setKind(_ kind: DocumentKind?, documentId: Int64) {
+        try? withStatement("UPDATE documents SET kind = ? WHERE id = ?") { stmt in
+            if let kind {
+                sqlite3_bind_text(stmt, 1, kind.rawValue, -1, SQLITE_TRANSIENT)
+            } else {
+                sqlite3_bind_null(stmt, 1)
+            }
+            sqlite3_bind_int64(stmt, 2, documentId)
+            try step(stmt)
+        }
+    }
 
     // MARK: - Folders
 
@@ -166,6 +218,7 @@ final class DocumentStore {
         for doc in documents(folderId: id) {
             deleteDocument(id: doc.id)
         }
+        nameIndex = nil
         try? withStatement("DELETE FROM folders WHERE id = ?") { stmt in
             sqlite3_bind_int64(stmt, 1, id)
             try step(stmt)
@@ -177,7 +230,7 @@ final class DocumentStore {
 
     func documents(folderId: Int64) -> [StoredDocument] {
         var result: [StoredDocument] = []
-        try? withStatement("SELECT id, folder_id, path, name, size, modified, embedded FROM documents WHERE folder_id = ?") { stmt in
+        try? withStatement("SELECT id, folder_id, path, name, size, modified, embedded, error IS NOT NULL, indexed FROM documents WHERE folder_id = ?") { stmt in
             sqlite3_bind_int64(stmt, 1, folderId)
             while sqlite3_step(stmt) == SQLITE_ROW {
                 result.append(StoredDocument(
@@ -187,7 +240,9 @@ final class DocumentStore {
                     name: columnText(stmt, 3),
                     size: sqlite3_column_int64(stmt, 4),
                     modified: sqlite3_column_double(stmt, 5),
-                    embedded: sqlite3_column_int(stmt, 6) != 0
+                    embedded: sqlite3_column_int(stmt, 6) != 0,
+                    failed: sqlite3_column_int(stmt, 7) != 0,
+                    indexed: sqlite3_column_double(stmt, 8)
                 ))
             }
         }
@@ -217,15 +272,17 @@ final class DocumentStore {
 
     /// Replaces a document and its chunks. Vectors are added to the in-memory mirror.
     func saveDocument(folderId: Int64, path: String, name: String, size: Int64, modified: Double,
-                      chunks: [NewChunk], usedOCR: Bool, error: String?) throws {
-        if let existing = documentId(folderId: folderId, path: path) {
+                      chunks: [NewChunk], usedOCR: Bool, error: String?, kind: DocumentKind? = nil) throws {
+        // A re-read file keeps its id: «Подходит» marks are stored by it.
+        let existing = documentId(folderId: folderId, path: path)
+        if let existing {
             deleteDocument(id: existing, updateMemory: true)
         }
         let ext = (name as NSString).pathExtension.lowercased()
         let embedded = !chunks.isEmpty && chunks.allSatisfy { $0.vector != nil }
         try withStatement("""
-            INSERT INTO documents(folder_id, path, name, ext, size, modified, indexed, chunks, ocr, embedded, error)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            INSERT INTO documents(folder_id, path, name, ext, size, modified, indexed, chunks, ocr, embedded, error, kind, id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
             """) { stmt in
             sqlite3_bind_int64(stmt, 1, folderId)
             sqlite3_bind_text(stmt, 2, path, -1, SQLITE_TRANSIENT)
@@ -242,8 +299,15 @@ final class DocumentStore {
             } else {
                 sqlite3_bind_null(stmt, 11)
             }
+            if let kind {
+                sqlite3_bind_text(stmt, 12, kind.rawValue, -1, SQLITE_TRANSIENT)
+            } else {
+                sqlite3_bind_null(stmt, 12)
+            }
+            if let existing { sqlite3_bind_int64(stmt, 13, existing) } else { sqlite3_bind_null(stmt, 13) }
             try step(stmt)
         }
+        nameIndex = nil
         let docId = sqlite3_last_insert_rowid(db)
         for chunk in chunks {
             try withStatement("INSERT INTO chunks(doc_id, page, text, vector) VALUES(?,?,?,?)") { stmt in
@@ -263,7 +327,8 @@ final class DocumentStore {
             // Title words help keyword search find the file by name.
             try withStatement("INSERT INTO chunk_text(rowid, text) VALUES(?, ?)") { stmt in
                 sqlite3_bind_int64(stmt, 1, chunkId)
-                sqlite3_bind_text(stmt, 2, name + "\n" + chunk.text, -1, SQLITE_TRANSIENT)
+                let text = (name + "\n" + chunk.text).replacingOccurrences(of: "ё", with: "е").replacingOccurrences(of: "Ё", with: "Е")
+                sqlite3_bind_text(stmt, 2, text, -1, SQLITE_TRANSIENT)
                 try step(stmt)
             }
             if let vector = chunk.vector {
@@ -289,6 +354,7 @@ final class DocumentStore {
             sqlite3_bind_int64(stmt, 1, id)
             try step(stmt)
         }
+        nameIndex = nil
         if updateMemory { needsReload = true }
     }
 
@@ -301,6 +367,7 @@ final class DocumentStore {
 
     func reset() {
         try? exec("DELETE FROM chunk_text; DELETE FROM chunks; DELETE FROM documents;")
+        nameIndex = nil
         loadVectors()
     }
 
@@ -310,10 +377,9 @@ final class DocumentStore {
     // MARK: - Search
 
     /// Chunk ids whose text matches the words (prefix match), best first.
-    func keywordMatches(words: [String], limit: Int = 300) -> [Int64] {
-        let terms = DocumentRelevance.terms(words.joined(separator: " "))
+    func keywordMatches(terms: [String], limit: Int = 300) -> [Int64] {
         guard !terms.isEmpty else { return [] }
-        let match = terms.map { "\"\($0)\"*" }.joined(separator: " OR ")
+        let match = terms.map(DocumentRelevance.ftsTerm).joined(separator: " OR ")
         var ids: [Int64] = []
         try? withStatement("SELECT rowid FROM chunk_text WHERE chunk_text MATCH ? ORDER BY rank LIMIT ?") { stmt in
             sqlite3_bind_text(stmt, 1, match, -1, SQLITE_TRANSIENT)
@@ -339,6 +405,7 @@ final class DocumentStore {
 
     /// Crude stemming for prefix search: "налоговый" → "налогов", "договора" → "догово".
     static func stem(_ word: String) -> String {
+        if DocumentRelevance.indeclinable.contains(word) { return word }
         let isCyrillic = word.range(of: "\\p{Cyrillic}", options: .regularExpression) != nil
         if isCyrillic && word.count >= 6 { return String(word.dropLast(2)) }
         if isCyrillic && word.count == 5 { return String(word.dropLast(1)) }
@@ -372,28 +439,42 @@ final class DocumentStore {
         return result
     }
 
-    /// Documents whose file name or path contains any of the stems, as their first chunk.
-    func documentTermMatches(terms: [String], limit: Int = 200) -> [Int64] {
-        guard !terms.isEmpty else { return [] }
-        let clause = terms.map { _ in "(d.name LIKE ? OR d.path LIKE ?)" }.joined(separator: " OR ")
-        var ids: [Int64] = []
+    /// One document for name search: its first chunk and the words of its name and path.
+    struct NameEntry {
+        let documentId: Int64
+        let firstChunk: Int64
+        let name: Set<Substring>
+        let path: Set<Substring>
+        let kind: DocumentKind?
+        let modified: Double
+        let fileName: String
+        let filePath: String
+    }
+
+    /// Built on the first search after a change. SQL LIKE is not used: SQLite folds case
+    /// only for Latin, so a folder «Резюме» was never found.
+    private var nameIndex: [NameEntry]?
+
+    func names() -> [NameEntry] {
+        if let nameIndex { return nameIndex }
+        var result: [NameEntry] = []
         try? withStatement("""
-            SELECT MIN(c.id) FROM documents d JOIN chunks c ON c.doc_id = d.id
-            WHERE \(clause) GROUP BY d.id LIMIT ?
+            SELECT d.id, MIN(c.id), d.name, d.path, d.kind, d.modified
+            FROM documents d JOIN chunks c ON c.doc_id = d.id GROUP BY d.id
             """) { stmt in
-            var index: Int32 = 1
-            for term in terms {
-                for _ in 0..<2 {
-                    sqlite3_bind_text(stmt, index, "%\(term)%", -1, SQLITE_TRANSIENT)
-                    index += 1
-                }
-            }
-            sqlite3_bind_int(stmt, index, Int32(limit))
             while sqlite3_step(stmt) == SQLITE_ROW {
-                ids.append(sqlite3_column_int64(stmt, 0))
+                let name = columnText(stmt, 2), path = columnText(stmt, 3)
+                result.append(NameEntry(
+                    documentId: sqlite3_column_int64(stmt, 0), firstChunk: sqlite3_column_int64(stmt, 1),
+                    name: DocumentRelevance.nameWords(name),
+                    path: DocumentRelevance.nameWords((path as NSString).deletingLastPathComponent),
+                    kind: DocumentKind(rawValue: columnText(stmt, 4)),
+                    modified: sqlite3_column_double(stmt, 5), fileName: name, filePath: path
+                ))
             }
         }
-        return ids
+        nameIndex = result
+        return result
     }
 
     // MARK: - Internals

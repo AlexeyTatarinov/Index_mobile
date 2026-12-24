@@ -26,6 +26,8 @@ struct PhotoRecord {
     let longitude: Double?
     let vector: [Float]
     let text: String
+    /// Length of the text found by the quick pass; nil when `text` is from it.
+    var coarseLength: Int? = nil
 }
 
 final class IndexDatabase {
@@ -82,6 +84,20 @@ final class IndexDatabase {
                 id UNINDEXED, text, tokenize = 'unicode61 remove_diacritics 2'
             )
             """)
+        // Added in build 18; each fails harmlessly when the column exists.
+        // ocr_version: which text recognition pass a photo has had.
+        // coarse_len: length of the large text only, the measure of "mostly text" photos.
+        try? exec("ALTER TABLE photos ADD COLUMN ocr_version INTEGER NOT NULL DEFAULT 0")
+        try? exec("ALTER TABLE photos ADD COLUMN coarse_len INTEGER")
+        try? exec("ALTER TABLE photos ADD COLUMN kind TEXT")
+        try exec("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        do {
+            try migrate()
+        } catch {
+            // The index still works with the old text; the next launch tries again.
+            try? exec("ROLLBACK")
+            AppLog.shared.add("Обновление текста на фото не удалось: \(error.localizedDescription)")
+        }
         // Scene labels from Apple's classifier; "" means "tried, nothing found".
         try exec("CREATE TABLE IF NOT EXISTS photo_labels(id TEXT PRIMARY KEY, labels TEXT NOT NULL)")
         try loadAll()
@@ -120,14 +136,7 @@ final class IndexDatabase {
             sqlite3_bind_text(stmt, 7, record.text, -1, SQLITE_TRANSIENT)
             try step(stmt)
         }
-        if record.text.count >= Self.textHeavyLength { textHeavyIds.insert(record.id) }
-        if !record.text.isEmpty {
-            try withStatement("INSERT INTO photo_text(id, text) VALUES(?, ?)") { stmt in
-                sqlite3_bind_text(stmt, 1, record.id, -1, SQLITE_TRANSIENT)
-                sqlite3_bind_text(stmt, 2, record.text, -1, SQLITE_TRANSIENT)
-                try step(stmt)
-            }
-        }
+        try setText(record.text, coarseLength: record.coarseLength ?? record.text.count, for: record.id)
         appendInMemory(id: record.id, created: record.created?.timeIntervalSince1970,
                        lat: record.latitude, lon: record.longitude, vector: record.vector)
     }
@@ -140,6 +149,7 @@ final class IndexDatabase {
         for id in present {
             labelsById[id] = nil
             textHeavyIds.remove(id)
+            resumeIds.remove(id)
             for sql in ["DELETE FROM photos WHERE id = ?", "DELETE FROM photo_text WHERE id = ?",
                         "DELETE FROM photo_labels WHERE id = ?"] {
                 try? withStatement(sql) { stmt in
@@ -172,11 +182,111 @@ final class IndexDatabase {
         try? exec("DELETE FROM photo_labels")
         labelsById = [:]
         textHeavyIds = []
+        resumeIds = []
         ids = []; created = []; months = []; latitudes = []; longitudes = []
         vectors = []; dimension = 0; rowOf = [:]
     }
 
-    // MARK: - Reading
+    // MARK: - Text on photos
+
+    /// Current recognition pass: 2 = small text on photos of documents is read too.
+    static let ocrVersion = 2
+    /// Photos whose text reads like a CV.
+    private(set) var resumeIds: Set<String> = []
+
+    /// Rows whose text is recognized as this kind of document.
+    func rows(of kind: DocumentKind) -> [Int] {
+        switch kind {
+        case .resume: return resumeIds.compactMap { rowOf[$0] }
+        }
+    }
+
+    /// Stores the text of a photo that is already in `photos`, replacing what was there.
+    func setText(_ text: String, coarseLength: Int, for id: String) throws {
+        let kind = DocumentKind.detect(text)
+        try withStatement("UPDATE photos SET ocr = ?, coarse_len = ?, kind = ?, ocr_version = ? WHERE id = ?") { stmt in
+            sqlite3_bind_text(stmt, 1, text, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(stmt, 2, Int32(coarseLength))
+            if let kind { sqlite3_bind_text(stmt, 3, kind.rawValue, -1, SQLITE_TRANSIENT) } else { sqlite3_bind_null(stmt, 3) }
+            sqlite3_bind_int(stmt, 4, Int32(Self.ocrVersion))
+            sqlite3_bind_text(stmt, 5, id, -1, SQLITE_TRANSIENT)
+            try step(stmt)
+        }
+        try withStatement("DELETE FROM photo_text WHERE id = ?") { stmt in
+            sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+            try step(stmt)
+        }
+        if !text.isEmpty {
+            try withStatement("INSERT INTO photo_text(id, text) VALUES(?, ?)") { stmt in
+                sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 2, Self.foldYo(text), -1, SQLITE_TRANSIENT)
+                try step(stmt)
+            }
+        }
+        if coarseLength >= Self.textHeavyLength { textHeavyIds.insert(id) } else { textHeavyIds.remove(id) }
+        if kind == .resume { resumeIds.insert(id) } else { resumeIds.remove(id) }
+    }
+
+    /// Photos read by an older pass, with the length of the text it found.
+    func idsWithOldText() -> [(id: String, length: Int)] {
+        var result: [(id: String, length: Int)] = []
+        try? withStatement("SELECT id, length(ocr) FROM photos WHERE model = ? AND ocr_version < ? ORDER BY created DESC") { stmt in
+            sqlite3_bind_text(stmt, 1, model, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(stmt, 2, Int32(Self.ocrVersion))
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let c = sqlite3_column_text(stmt, 0) { result.append((String(cString: c), Int(sqlite3_column_int(stmt, 1)))) }
+            }
+        }
+        return result
+    }
+
+    /// Nothing more to read on these photos.
+    func markTextCurrent(_ ids: [String]) {
+        try? exec("SAVEPOINT text_current")
+        for id in ids {
+            try? withStatement("UPDATE photos SET ocr_version = ? WHERE id = ?") { stmt in
+                sqlite3_bind_int(stmt, 1, Int32(Self.ocrVersion))
+                sqlite3_bind_text(stmt, 2, id, -1, SQLITE_TRANSIENT)
+                try step(stmt)
+            }
+        }
+        try? exec("RELEASE text_current")
+    }
+
+    /// FTS5 does not read "ё" as "е"; both the stored text and the query are folded.
+    static func foldYo(_ text: String) -> String {
+        text.replacingOccurrences(of: "ё", with: "е").replacingOccurrences(of: "Ё", with: "Е")
+    }
+
+    /// Text recognized by older builds: "ё" folded once, CVs told from their text.
+    private func migrate() throws {
+        let version = "1.\(DocumentKind.version)"
+        var current = ""
+        try withStatement("SELECT value FROM meta WHERE key = 'text'") { stmt in
+            if sqlite3_step(stmt) == SQLITE_ROW, let c = sqlite3_column_text(stmt, 0) { current = String(cString: c) }
+        }
+        guard current != version else { return }
+        var resumes: [String] = []
+        try withStatement("SELECT id, ocr FROM photos WHERE length(ocr) >= 60") { stmt in
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let id = sqlite3_column_text(stmt, 0), let text = sqlite3_column_text(stmt, 1) else { continue }
+                if DocumentKind.detect(String(cString: text)) == .resume { resumes.append(String(cString: id)) }
+            }
+        }
+        try exec("""
+            BEGIN;
+            DELETE FROM photo_text;
+            INSERT INTO photo_text(id, text) SELECT id, replace(replace(ocr, 'ё', 'е'), 'Ё', 'Е') FROM photos WHERE ocr != '';
+            UPDATE photos SET kind = NULL;
+            """)
+        for id in resumes {
+            try withStatement("UPDATE photos SET kind = 'resume' WHERE id = ?") { stmt in
+                sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+                try step(stmt)
+            }
+        }
+        try exec("INSERT OR REPLACE INTO meta(key, value) VALUES('text', '\(version)'); COMMIT;")
+    }
 
     // MARK: - Labels
 
@@ -196,10 +306,15 @@ final class IndexDatabase {
     }
 
     private func loadTextHeavy() {
-        try? withStatement("SELECT id FROM photos WHERE length(ocr) >= ?") { stmt in
+        try? withStatement("SELECT id FROM photos WHERE COALESCE(coarse_len, length(ocr)) >= ?") { stmt in
             sqlite3_bind_int(stmt, 1, Int32(Self.textHeavyLength))
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let c = sqlite3_column_text(stmt, 0) { textHeavyIds.insert(String(cString: c)) }
+            }
+        }
+        try? withStatement("SELECT id FROM photos WHERE kind = 'resume'") { stmt in
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let c = sqlite3_column_text(stmt, 0) { resumeIds.insert(String(cString: c)) }
             }
         }
     }
@@ -250,6 +365,7 @@ final class IndexDatabase {
         guard !terms.isEmpty else { return [] }
         func pattern(_ term: String) -> String {
             let cyrillic = term.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) }
+            if DocumentRelevance.indeclinable.contains(term) { return "\"\(term)\"" }
             if cyrillic && term.count >= 5 { return "\"\(PlaceIndex.stem(term))\"*" }
             if term.count >= 4 { return "\"\(term)\"*" }
             return "\"\(term)\""

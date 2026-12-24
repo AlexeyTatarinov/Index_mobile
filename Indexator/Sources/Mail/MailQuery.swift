@@ -14,6 +14,8 @@ enum MailQuery {
     static let semanticLimit = 25
     /// Similarity at which an email without the query words is still shown.
     static let strongSemantic: Float = 0.9
+    /// Meaning-only emails shown when no email has the words.
+    static let similarLimit = 3
 
     static let stopWords: Set<String> = [
         // Russian filler and request words
@@ -45,7 +47,8 @@ enum MailQuery {
         return words.compactMap { raw -> [String]? in
             let word = fold(raw.lowercased()).filter { $0.isLetter || $0.isNumber }
             guard !stopWords.contains(word) else { return nil }
-            let isAcronym = word.count == 2 && raw.filter(\.isLetter).allSatisfy(\.isUppercase)
+            // "cv" typed without capitals is an acronym too: the search field never adds them.
+            let isAcronym = word.count == 2 && (raw.filter(\.isLetter).allSatisfy(\.isUppercase) || !QuerySynonyms.alternatives(for: word).isEmpty)
             guard word.count >= 3 || isAcronym || (word.count == 2 && word.allSatisfy(\.isNumber)) else { return nil }
             let own = stem(word)
             guard seen.insert(own).inserted else { return nil }
@@ -66,6 +69,7 @@ enum MailQuery {
     /// Crude stemming for prefix search: long Cyrillic words lose their ending
     /// (1-3 letters), short ones stay whole. Latin words lose a plural "s" only.
     static func stem(_ word: String) -> String {
+        if DocumentRelevance.indeclinable.contains(word) { return word }
         let n = word.count
         if word.range(of: "\\p{Cyrillic}", options: .regularExpression) != nil {
             if n >= 9 { return String(word.prefix(n - 3)) }
